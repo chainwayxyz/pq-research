@@ -12,6 +12,21 @@ use sha3::{
     Shake256,
     digest::{ExtendableOutput, Update, XofReader},
 };
+use std::sync::{Arc, LazyLock};
+
+// Only the public gate topology is shared. Each slot still gets new chains,
+// wire labels, context, translation material and seal.
+fn circuit(p: &Profile, width: usize) -> Arc<Circuit> {
+    static FULL: LazyLock<Arc<Circuit>> = LazyLock::new(|| {
+        let p = Profile::new(Method::Variable).unwrap();
+        Arc::new(Circuit::build(&p, p.bits))
+    });
+    if p.method.variable() && width == crate::variable::bits() {
+        Arc::clone(&FULL)
+    } else {
+        Arc::new(Circuit::build(p, width))
+    }
+}
 fn pad(prefix: &[u8], tag: &[u8], i: usize, label: &Key) -> Key {
     xkey(&[prefix, tag, &(i as u64).to_be_bytes(), label])
 }
@@ -53,13 +68,16 @@ fn tag(header: &[u8], key: &Key, inputs: &[Key], mask: &Option<Key>, body: &[Key
 }
 fn parity(p: &Profile) -> Option<bool> {
     (p.method != Method::Mixed).then(|| {
-        p.counts
+        let nominal: usize = p
+            .counts
             .iter()
             .enumerate()
-            .map(|(d, c)| d.count_ones() as usize * c)
-            .sum::<usize>()
-            % 2
-            != 0
+            .map(|(d, c)| p.wire_digit(d).count_ones() as usize * c)
+            .sum();
+        // Each crossing subtracts one from the digit sum and flips exactly
+        // one Gray bit. All assignments therefore have the same parity.
+        let crossings = usize::from(p.method.variable()) * crate::variable::EXTRA;
+        !(nominal + crossings).is_multiple_of(2)
     })
 }
 fn header(prefix: &[u8], n: usize, parity: Option<bool>) -> Vec<u8> {
@@ -88,6 +106,25 @@ pub struct Converter {
     pub locks: Vec<Pair>,
 }
 impl Converter {
+    /// Price the public material from the gate and threshold networks.
+    /// This creates no chains, keys, ciphertexts or output labels.
+    pub fn public_bytes(p: &Profile, width: usize) -> Result<usize> {
+        ensure!(
+            width > 0 && width <= p.bits && !matches!(p.method, Method::Direct(_)),
+            "invalid dense slot"
+        );
+        let c = circuit(p, width);
+        let ands = c
+            .gates
+            .iter()
+            .filter(|g| matches!(g, Gate::And(..)))
+            .count();
+        let pairs = p.n * (p.last() + 1) + c.outputs.len();
+        let rows =
+            translate::table_rows(p) + c.inputs + usize::from(parity(p).is_none()) + 1 + ands;
+        Ok(64 * pairs + 32 * rows)
+    }
+
     pub fn generate(s: &Signer, width: usize) -> Result<Self> {
         let p = &s.profile;
         ensure!(
@@ -117,7 +154,7 @@ impl Converter {
             .map(|_| (0..p.width()).map(|_| source()).collect())
             .collect();
         let (pins, table) = translate::generate(&ctx, p, &s.chains, &pairs, &seed)?;
-        let c = Circuit::build(p, width);
+        let c = circuit(p, width);
         let mut delta = source()[0];
         delta[31] |= 1;
         let mut values = Vec::with_capacity(c.inputs + c.gates.len() + 1);
@@ -157,8 +194,8 @@ impl Converter {
                 ]
             })
             .collect();
-        // Seal the gate body to the XOR of all active input keys. Mixed-stage
-        // histograms may have either parity, so they also need a parity mask.
+        // Seal the gate body to the XOR of all active input keys. Only the
+        // mixed-stage method needs a second possible parity.
         let parity = parity(p);
         let h = header(&prefix, c.inputs, parity);
         let bit = parity.unwrap_or(false);
@@ -206,7 +243,7 @@ impl Converter {
         );
         let active = translate::recover(&self.ctx, &self.p, &self.pins, &self.table, op)?;
         let prefix = [&b"Clementine/public-half/v1"[..], &self.ctx].concat();
-        let c = Circuit::build(&self.p, self.width);
+        let c = circuit(&self.p, self.width);
         let mut values = vec![[0; 32]];
         let mut bits = vec![false];
         values.reserve(c.inputs + c.gates.len());
@@ -214,7 +251,8 @@ impl Converter {
         let mut aggregate = [0; 32];
         let mut parity_bit = false;
         for (i, k) in active.iter().enumerate() {
-            let bit = (op.digits[i / self.p.width()] >> (i % self.p.width())) & 1 != 0;
+            let digit = self.p.wire_digit(op.digits[i / self.p.width()]);
+            let bit = (digit >> (i % self.p.width())) & 1 != 0;
             let mut v = pad(&prefix, &[b'I', bit as u8], i, k);
             if bit {
                 v = xor(v, self.adapters[i]);

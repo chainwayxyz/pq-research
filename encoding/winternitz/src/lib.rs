@@ -6,6 +6,7 @@ pub mod plan;
 pub mod replay;
 pub mod script;
 pub mod translate;
+mod variable;
 
 use rand::{RngCore, rngs::OsRng};
 use sha2::{Digest, Sha256};

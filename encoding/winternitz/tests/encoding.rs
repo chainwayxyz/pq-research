@@ -3,6 +3,7 @@ use num_bigint::BigUint as Big;
 use std::str::FromStr;
 use winternitz::{
     codec::{Method, Profile, Signer, open, small, space},
+    converter::Converter,
     direct::{Dictionary, query_bound},
     hash,
     plan::{Assembler, Layout, STANDARD, Slot, logical_value, plan, totals},
@@ -55,7 +56,9 @@ fn measured_transaction_budgets() -> Result<()> {
 }
 #[test]
 fn no_padding_even_across_transactions() -> Result<()> {
-    for layout in ["mirror", "25", "mixed", "d17", "d19", "d20"] {
+    for layout in [
+        "variable", "strict", "mirror", "25", "mixed", "d17", "d19", "d20",
+    ] {
         for n in [1, 2, 3, 20, 251, 252, 253, 3024, 3025] {
             let mut bytes: Vec<_> = (0..n).map(|i| (i * 173) as u8).collect();
             bytes[n - 1] = 0;
@@ -94,6 +97,7 @@ fn dense_openings_and_independent_labels() -> Result<()> {
         let ends = signer.ends.clone();
         let value = Big::from_bytes_be(&(0..bytes).map(|i| (i * 37) as u8).collect::<Vec<_>>());
         let c = Translation::generate(&signer, 8 * bytes)?;
+        assert_eq!(Converter::public_bytes(&p, 8 * bytes)?, c.bytes());
         if expected != 0 {
             assert_eq!(c.bytes(), expected, "{m}");
         }

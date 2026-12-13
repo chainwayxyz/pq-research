@@ -1,5 +1,8 @@
 //! Boolean rank decoder shared by the garbler and evaluator. Wires are little-endian.
-use crate::codec::{Method, OFFSETS, Profile, choose, mixed_counts};
+use crate::{
+    codec::{Method, OFFSETS, Profile, choose, mixed_counts},
+    variable::{EXTRA, LIMIT, MOBILE, PRECISION, STAGES},
+};
 use num_bigint::BigUint as Big;
 use num_integer::Integer;
 use num_traits::{One, Zero};
@@ -138,9 +141,56 @@ impl Circuit {
             .map(|v| wire(self, sel, v.clone(), &mut cache))
             .collect()
     }
+    // Many wide, public tables share one address. Decode the low bits to
+    // one-hot wires once. A byte of a truth table selects an XOR of eight
+    // mutually exclusive wires, so only the high bits need multiplexers.
+    fn wide_lut(&mut self, sel: &[Wire], tables: &[Big]) -> Word {
+        let low = (sel.len() + 5) / 2;
+        let mut indicators = vec![1];
+        for &bit in &sel[..low] {
+            for i in 0..indicators.len() {
+                let high = self.and(indicators[i], bit);
+                indicators[i] = self.xor(indicators[i], high);
+                indicators.push(high);
+            }
+        }
+        fn subset(c: &mut Circuit, cache: &mut [Wire; 256], inputs: &[Wire], mask: usize) -> Wire {
+            if mask == 0 {
+                return 0;
+            }
+            if cache[mask] == Wire::MAX {
+                let tail = subset(c, cache, inputs, mask & (mask - 1));
+                cache[mask] = c.xor(tail, inputs[mask.trailing_zeros() as usize]);
+            }
+            cache[mask]
+        }
+        let stride = indicators.len() / 8;
+        let mut cache = vec![[Wire::MAX; 256]; stride];
+        tables
+            .iter()
+            .map(|t| {
+                let mut parts = vec![0; 1 << (sel.len() - low)];
+                for (i, b) in t.to_bytes_le().into_iter().enumerate() {
+                    if b == 0 {
+                        continue;
+                    }
+                    let k = i % stride;
+                    let term = subset(self, &mut cache[k], &indicators[k * 8..], b as usize);
+                    parts[i / stride] = self.xor(parts[i / stride], term);
+                }
+                for &bit in &sel[low..] {
+                    for i in 0..parts.len() / 2 {
+                        parts[i] = self.mux(bit, parts[2 * i + 1], parts[2 * i]);
+                    }
+                    parts.truncate(parts.len() / 2);
+                }
+                parts[0]
+            })
+            .collect()
+    }
     // Merge sorted runs of (digit, complemented physical index), carrying each
     // occurrence’s position in the pool left after removing smaller digits.
-    fn constant_rank(&mut self, rows: &[Word], p: &Profile) -> Word {
+    fn sorted_positions(&mut self, rows: &[Word]) -> (Vec<Word>, Vec<Word>) {
         let levels = bitlen(rows.len() - 1);
         let mut keys: Vec<_> = rows
             .iter()
@@ -189,6 +239,10 @@ impl Circuit {
                 }
             }
         }
+        (keys, pos)
+    }
+    fn constant_rank(&mut self, rows: &[Word], p: &Profile) -> Word {
+        let (_, pos) = self.sorted_positions(rows);
         let mut end = p.n - p.counts[p.last()];
         let mut acc = vec![];
         let mut span = Big::one();
@@ -218,6 +272,146 @@ impl Circuit {
             acc = result;
         }
         acc
+    }
+    fn less(&mut self, x: &[Wire], y: &[Wire]) -> Wire {
+        let inv: Word = y.iter().map(|v| v ^ 1).collect();
+        self.add(x, &inv, 1).1 ^ 1
+    }
+
+    // The sorted digit boundary is displaced from its nominal position by
+    // f[d] in 0..=3. Check both sides, then encode the three unary comparisons.
+    fn crossings(&mut self, keys: &[Word], p: &Profile) -> (Vec<Word>, Wire) {
+        let levels = bitlen(p.n - 1);
+        // The upper tail must consist entirely of the reserved omission digit.
+        let mut valid = self.less(&keys[p.n - 1][levels..], &word(p.last() + 1, p.width()));
+        let mut f = vec![word(0, 2)];
+        let mut end = 0;
+        for (d, s) in STAGES.iter().enumerate() {
+            end += s.count;
+            let upper = word(d + 1, p.width());
+            let mut le = |k: usize| self.less(&keys[k][levels..], &upper);
+            let before = le(end - 1);
+            if d == MOBILE {
+                let after = le(end);
+                valid = self.and(valid, before);
+                valid = self.and(valid, after ^ 1);
+                f.push(word(0, 2));
+                continue;
+            }
+            let [a, b, c] = [end, end + 1, end + 2].map(&mut le);
+            let after = le(end + LIMIT);
+            valid = self.and(valid, before);
+            valid = self.and(valid, after ^ 1);
+            let ac = self.xor(a, c);
+            f.push(vec![self.xor(ac, b), b]);
+        }
+        (f, valid)
+    }
+
+    // Combinadic rank of the positions occupied by one digit. Sorted equal
+    // digits have decreasing physical indices, so read from their right edge.
+    fn subset(&mut self, pos: &[Word], d: usize, incoming: &[Wire], next: &[Wire]) -> Word {
+        let s = &STAGES[d];
+        let end = pos.len() - s.pool + s.count;
+        let width = choose(s.pool, s.count + LIMIT).bits() as usize;
+        let mut local = vec![0; width];
+        let flags = bitmaps(
+            (0..16).map(|i: usize| {
+                let count = (s.count + (i >> 2)).saturating_sub(i & LIMIT);
+                Big::from((1 << count) - 1usize)
+            }),
+            s.count + LIMIT,
+        );
+        let used = self.lut(&[incoming, next].concat(), &flags);
+        let w = bitlen(s.pool - 1);
+        for (i, &keep) in used.iter().enumerate() {
+            let selected: Word = (0..w)
+                .map(|bit| {
+                    let x = [0, 1, 2, 3]
+                        .map(|k| (end + k).checked_sub(i + 1).map_or(0, |j| pos[j][bit]));
+                    let a = self.mux(next[0], x[1], x[0]);
+                    let b = self.mux(next[0], x[3], x[2]);
+                    let v = self.mux(next[1], b, a);
+                    self.and(keep, v)
+                })
+                .collect();
+            let term = if i == 0 {
+                resize(&selected, width)
+            } else {
+                let t = bitmaps((0..1 << w).map(|x| choose(x, i + 1)), width);
+                self.wide_lut(&selected, &t)
+            };
+            local = self.add(&local, &term, 0).0;
+        }
+        local
+    }
+
+    fn variable_rank(&mut self, rows: &[Word], p: &Profile) -> (Word, Wire) {
+        let (keys, pos) = self.sorted_positions(rows);
+        let (f, mut valid) = self.crossings(&keys, p);
+        let mut result = vec![];
+        let mut carry = word(0, PRECISION);
+        let mut left = word(0, bitlen(EXTRA));
+        for (d, s) in STAGES.iter().enumerate().rev() {
+            let (incoming, next) = (&f[d], &f[d + 1]);
+            let (sum, overflow) = self.add(&left, &resize(next, left.len()), 0);
+            valid = self.and(valid, overflow ^ 1);
+            left = sum;
+            let local = self.subset(&pos, d, incoming, next);
+            // Address the same integer tables as the clear decoder. Zero
+            // capacity or zero radix denotes an excluded state or transition.
+            let state = [&left[..], incoming].concat();
+            let address = [&state[..], next].concat();
+            let width = local.len() + PRECISION + 1;
+            let cap = bitmaps(
+                (0..1 << state.len()).map(|x: usize| {
+                    let q = x & ((1 << left.len()) - 1);
+                    Big::from(if q <= EXTRA {
+                        s.capacity(x >> left.len(), q)
+                    } else {
+                        0
+                    })
+                }),
+                width - s.shift,
+            );
+            let capacity = self.wide_lut(&state, &cap);
+            let data = bitmaps(
+                (0..1 << address.len()).map(|x: usize| {
+                    let q = x & ((1 << left.len()) - 1);
+                    let a = x >> left.len();
+                    if q > EXTRA {
+                        return Big::zero();
+                    }
+                    let branch = s.branch(a & LIMIT, q, a >> 2);
+                    (Big::from(branch.offset) << local.len()) | Big::from(branch.radix)
+                }),
+                width + local.len(),
+            );
+            let lookup = self.wide_lut(&address, &data);
+            let (radix, offset) = lookup.split_at(local.len());
+            let missing = radix.iter().fold(1, |w, &v| self.and(w, v ^ 1));
+            valid = self.and(valid, missing ^ 1);
+            let product = self.mul(&carry, radix);
+            let v = self.add(&resize(&product, width), offset, 0).0;
+            let value = self.add(&v, &resize(&local, width), 0).0;
+            let fits = self.less(&value[s.shift..], &capacity);
+            valid = self.and(valid, fits);
+            result.extend_from_slice(&value[..s.shift]);
+            carry = if d == 0 {
+                value
+            } else {
+                resize(&value[s.shift..], PRECISION)
+            };
+        }
+        let total = self.equal_constant(&left, EXTRA);
+        valid = self.and(valid, total);
+        result.extend(carry);
+        (result, valid)
+    }
+    fn equal_constant(&mut self, v: &[Wire], n: usize) -> Wire {
+        v.iter()
+            .zip(word(n, v.len()))
+            .fold(1, |w, (&a, b)| self.and(w, a ^ b ^ 1))
     }
     fn mul(&mut self, a: &[Wire], b: &[Wire]) -> Word {
         let width = a.len() + b.len();
@@ -341,20 +535,27 @@ impl Circuit {
             gates: vec![],
             outputs: vec![],
         };
-        let rows: Vec<_> = (0..p.n)
+        let mut rows: Vec<Word> = (0..p.n)
             .map(|i| {
                 (0..p.width())
                     .map(|j| 2 * (1 + i * p.width() + j) as u32)
                     .collect()
             })
             .collect();
-        let v = if p.method == Method::Mixed {
-            c.mixed_rank(&rows)
-        } else {
-            c.constant_rank(&rows, p)
+        // Convert Gray digits back to binary using only free XOR gates.
+        if p.method.gray() {
+            for row in &mut rows {
+                for i in (0..row.len() - 1).rev() {
+                    row[i] = c.xor(row[i], row[i + 1]);
+                }
+            }
+        }
+        let (v, mut valid) = match p.method {
+            Method::Variable | Method::Strict => c.variable_rank(&rows, p),
+            Method::Mixed => (c.mixed_rank(&rows), 1),
+            _ => (c.constant_rank(&rows, p), 1),
         };
         assert!(width > 0 && width <= v.len());
-        let mut valid = 1;
         for &high in &v[width..] {
             valid = c.and(valid, high ^ 1);
         }

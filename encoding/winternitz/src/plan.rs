@@ -1,6 +1,7 @@
 //! The proof is one bit stream. A slot owns an exact bit range even at a transaction boundary.
 use crate::{
-    codec::{Method, Profile},
+    codec::{Method, Profile, distances},
+    converter::Converter,
     direct::table_size,
     script::{Weights, tx_weight},
 };
@@ -86,6 +87,8 @@ pub type Plan = Vec<Vec<Input>>;
 #[derive(Clone, Copy, Debug)]
 pub enum Layout {
     Mirror,
+    Variable,
+    Strict,
     Batch(Method),
     MixedDirect,
     Checkpoint,
@@ -95,6 +98,8 @@ impl std::str::FromStr for Layout {
     fn from_str(s: &str) -> Result<Self> {
         Ok(match s {
             "mirror" => Self::Mirror,
+            "variable" => Self::Variable,
+            "strict" => Self::Strict,
             "17-19" => Self::MixedDirect,
             "25-47" => Self::Checkpoint,
             _ => Self::Batch(s.parse()?),
@@ -112,12 +117,46 @@ pub fn totals(plan: &Plan) -> (usize, usize, usize) {
         weights.iter().map(|w| w.div_ceil(4)).sum(),
     )
 }
+
+pub struct Resources {
+    pub slots: usize,
+    pub chain_nodes: u128,
+    pub bytes_per_copy: u128,
+}
+
+/// Count a distinct circuit only once, including for partially filled slots.
+/// Multiple verifier copies share the chains but require separate tables.
+pub fn resources(plan: &Plan) -> Result<Resources> {
+    let mut counts = HashMap::new();
+    for i in plan.iter().flatten() {
+        for s in &i.slots {
+            *counts.entry((i.method, s.bits)).or_insert(0usize) += 1;
+        }
+    }
+    let mut r = Resources {
+        slots: 0,
+        chain_nodes: 0,
+        bytes_per_copy: 0,
+    };
+    for ((method, width), count) in counts {
+        let p = Profile::new(method)?;
+        let bytes = match method {
+            Method::Direct(k) => table_size(k, width)?,
+            _ => Converter::public_bytes(&p, width)?,
+        };
+        r.slots += count;
+        r.chain_nodes += (p.n * (p.last() + p.prefix() + 1)) as u128 * count as u128;
+        r.bytes_per_copy += bytes as u128 * count as u128;
+    }
+    Ok(r)
+}
+
 static PRICES: LazyLock<HashMap<Method, (usize, Weights, Weights)>> = LazyLock::new(|| {
     let methods = [16, 25, 47, 70, 79, 101]
         .map(Method::Radix)
         .into_iter()
         .chain([8, 12, 16, 17, 19, 20].map(Method::Direct))
-        .chain([Method::Mixed]);
+        .chain([Method::Mixed, Method::Variable, Method::Strict]);
     methods
         .map(|m| {
             let p = Profile::new(m).unwrap();
@@ -129,6 +168,66 @@ fn price(m: Method) -> Result<&'static (usize, Weights, Weights)> {
     PRICES
         .get(&m)
         .ok_or_else(|| anyhow::anyhow!("unsupported profile"))
+}
+
+fn mirror_slot(bits: usize) -> Method {
+    [
+        Method::Direct(8),
+        Method::Radix(16),
+        Method::Radix(25),
+        Method::Radix(47),
+        Method::Radix(70),
+        Method::Radix(79),
+        Method::Radix(101),
+    ]
+    .into_iter()
+    .filter(|m| PRICES[m].0 >= bits)
+    .min_by_key(|m| PRICES[m].2.input[1])
+    .expect("one mirrored slot covers the requested bits")
+}
+
+// For each prefix, the smallest sufficient number of unused endpoints is
+// also the cheapest. Never exceed the chain count, depth or verification
+// work of the corresponding slot in the original mirrored plan.
+fn short(bits: usize, full: Method, reference: Method) -> Result<(Method, usize)> {
+    let cap = Profile::new(reference)?;
+    let max_steps = cap.last();
+    let max_hashes = cap.verification_hashes();
+    let mut best = (full, PRICES[&full].2.input[1]);
+    if bits <= cap.bits && PRICES[&reference].2.input[1] < best.1 {
+        best = (reference, PRICES[&reference].2.input[1]);
+    }
+    let mut ways = Big::from(1u8);
+    let mut counts = [0usize; 100];
+    let mut hashes = 0;
+    for (i, d) in distances(max_steps).take(cap.n - 1).enumerate() {
+        let m = i + 1;
+        hashes += d + 1;
+        if hashes > max_hashes {
+            break;
+        }
+        counts[d] += 1;
+        ways = ways * m / counts[d];
+        let mut space = ways.clone();
+        for r in 1..=cap.n - m {
+            space = space * (m + r) / r;
+            if space.bits() > bits as u64 {
+                let method = Method::Short {
+                    opened: m,
+                    omitted: r,
+                    max_steps,
+                    strict: full.guard(),
+                };
+                let p = Profile::new(method)?;
+                let cost = Weights::new(&p, false).input[1];
+                if cost < best.1 {
+                    best = (method, cost);
+                }
+                break;
+            }
+        }
+    }
+    Ok(best)
 }
 fn group_counts(count: usize, m: Method, ceiling: usize) -> Result<Vec<Vec<usize>>> {
     let w = &price(m)?.1.input;
@@ -240,30 +339,30 @@ pub fn plan(bytes: usize, layout: Layout, ceiling: usize) -> Result<Plan> {
             batch(&mut out, &mut at, 8 * x, a, ceiling)?;
             batch(&mut out, &mut at, length - 8 * x, b, ceiling)?;
         }
-        Layout::Mirror => {
+        Layout::Mirror | Layout::Variable | Layout::Strict => {
+            let full = match layout {
+                Layout::Variable => Method::Variable,
+                Layout::Strict => Method::Strict,
+                _ => Method::Radix(101),
+            };
+            let (capacity, _, weights) = price(full)?;
             let mut group = vec![];
             let mut sum = 0;
             while at < length {
                 let remaining = length - at;
-                let m = if remaining >= 2016 {
-                    Method::Radix(101)
+                let bits = remaining.min(*capacity);
+                let (m, extra) = if remaining >= *capacity {
+                    (full, weights.input[1])
+                } else if full.variable() {
+                    // The original slot at this ordinal starts earlier and
+                    // thus has at least as many bits left in the stream.
+                    let old = PRICES[&Method::Radix(101)].0;
+                    let old_bits = (length - (at / capacity) * old).min(old);
+                    short(bits, full, mirror_slot(old_bits))?
                 } else {
-                    [
-                        Method::Direct(8),
-                        Method::Radix(16),
-                        Method::Radix(25),
-                        Method::Radix(47),
-                        Method::Radix(70),
-                        Method::Radix(79),
-                        Method::Radix(101),
-                    ]
-                    .into_iter()
-                    .filter(|m| PRICES[m].0 >= remaining)
-                    .min_by_key(|m| PRICES[m].2.input[1])
-                    .unwrap()
+                    let m = mirror_slot(remaining);
+                    (m, price(m)?.2.input[1])
                 };
-                let (capacity, _, w) = price(m)?;
-                let extra = w.input[1];
                 if sum + extra + 210 + 4 * crate::script::compact_len(group.len() + 1) > ceiling {
                     if group.is_empty() {
                         bail!("one slot exceeds transaction budget")
@@ -272,10 +371,9 @@ pub fn plan(bytes: usize, layout: Layout, ceiling: usize) -> Result<Plan> {
                     sum = 0;
                 }
                 ensure!(214 + extra <= ceiling, "input exceeds transaction budget");
-                let bits = remaining.min(*capacity);
                 group.push(Input {
                     method: m,
-                    mirror: m == Method::Radix(101),
+                    mirror: m.mirrored(),
                     slots: vec![Slot { start: at, bits }],
                     weight: extra,
                 });
@@ -284,6 +382,15 @@ pub fn plan(bytes: usize, layout: Layout, ceiling: usize) -> Result<Plan> {
             }
             out.push(group);
         }
+    }
+    // For some short proofs the earlier guarded layout is already cheaper,
+    // including its small last input. Compare whole, independently rounded
+    // transactions so requiring the guards never raises the old budget.
+    if matches!(layout, Layout::Strict)
+        && let Ok(previous) = plan(bytes, Layout::Mirror, ceiling)
+        && totals(&previous).2 < totals(&out).2
+    {
+        return Ok(previous);
     }
     Ok(out)
 }

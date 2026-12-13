@@ -1,11 +1,12 @@
 //! Fund, publish and read back ordinary script-path spends on an isolated regtest node.
 use crate::{
     Key, Pair,
-    codec::{Method, Opening, Profile, Signer, Witness, open},
+    codec::{Method, Opening, Profile, Signer, Witness, open, scriptnum},
     converter::Converter,
     direct::Dictionary,
     plan::{Assembler, Input, Plan, Slot, logical_value},
     script::{leaf, tx_weight},
+    variable,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use bitcoin::{
@@ -356,8 +357,18 @@ pub fn replay(
         .collect();
     let first = &prepared[0];
     let mut bad = first.witness.clone();
-    bad[1].truncate(31);
+    bad.iter_mut()
+        .find(|item| item.len() == 32)
+        .context("missing chain opening")?
+        .truncate(31);
     reject(&node, serialize_hex(&spend(&[(&first.path, &bad)], &coins)))?;
+    if first.p.method.variable() {
+        // A shift may not reach below the mobile digests into the pending
+        // endpoint selectors, even though those are on the same stack.
+        let mut bad = first.witness.clone();
+        bad[2 * variable::MOBILE] = scriptnum(variable::MOBILE);
+        reject(&node, serialize_hex(&spend(&[(&first.path, &bad)], &coins)))?;
+    }
     let mut pending = HashSet::new();
     let mut locations = vec![];
     let (mut weight, mut vbytes, mut blocks, mut offset) = (0, 0, 0, 0);
@@ -428,7 +439,7 @@ pub fn replay(
                 w.pop() == Some(p.path.control.clone()) && w.pop() == Some(p.path.script.clone()),
                 "incorrect funded script path"
             );
-            let items = 2 * (p.p.n - p.p.counts[p.p.last()]);
+            let items = p.p.witness_items();
             ensure!(w.len() == items * p.slots.len(), "invalid witness count");
             for ((s, ends), w) in p.slots.iter().zip(&p.ends).zip(w.chunks_exact(items)) {
                 let op = open(&p.p, ends, w, p.reverse)?;

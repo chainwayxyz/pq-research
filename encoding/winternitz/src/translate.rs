@@ -3,7 +3,7 @@ use crate::{
     Key, Pair,
     circuit::merge_gates,
     codec::{FIXED, Keys, Method, Opening, PAIRS, Profile},
-    hash, xor,
+    hash, variable, xor,
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha512};
@@ -43,8 +43,10 @@ fn node(ctx: &Key, i: usize, d: usize, k: &Key) -> Key {
     };
     hash(&[&tag, &tag, k])
 }
-/// Keep only the comparators needed to determine a prefix or suffix of each child.
-fn selection(n: usize, count: usize, run: usize) -> Vec<(usize, usize)> {
+/// Sort a column containing between lo and hi active keys. Keeping the
+/// prefix through hi (or suffix from lo) suffices because comparators
+/// preserve the total number of active keys.
+fn selection(n: usize, lo: usize, hi: usize, run: usize, offset: usize) -> Vec<(usize, usize)> {
     fn sort(
         start: usize,
         size: usize,
@@ -66,31 +68,216 @@ fn selection(n: usize, count: usize, run: usize) -> Vec<(usize, usize)> {
         );
     }
     let mut gates = vec![];
-    let cut = n / 2;
-    for (start, size) in [(0, cut), (cut, n - cut)] {
-        if size == 0 {
-            continue;
+    sort(0, n.next_power_of_two(), n, run, offset, &mut gates);
+    let mut needed = vec![false; n];
+    let range = if hi <= n - lo { 0..hi } else { lo..n };
+    needed[range].fill(true);
+    let mut keep = vec![];
+    for (i, j) in gates.into_iter().rev() {
+        if needed[i] || needed[j] {
+            needed[i] = true;
+            needed[j] = true;
+            keep.push((i, j));
         }
-        let mut net = vec![];
-        sort(0, size.next_power_of_two(), size, run, start, &mut net);
-        let hi = count.min(size);
-        let lo = count.saturating_sub(n - size);
-        let mut needed = vec![false; size];
-        // The fixed total count determines the omitted positions.
-        let range = if hi <= size - lo { 0..hi } else { lo..size };
-        needed[range].fill(true);
-        let mut keep = vec![];
-        for (i, j) in net.into_iter().rev() {
-            if needed[i] || needed[j] {
-                needed[i] = true;
-                needed[j] = true;
-                keep.push((start + i, start + j));
+    }
+    keep.reverse();
+    keep
+}
+
+#[derive(Clone, Copy)]
+enum Complement {
+    Secret,
+    Public,
+    From(usize),
+}
+
+struct Network {
+    count: usize,
+    gates: Vec<(usize, usize)>,
+    ends: Vec<Complement>,
+}
+
+fn groups(p: &Profile) -> Vec<Vec<usize>> {
+    match p.method {
+        Method::Mixed => GROUPS.iter().map(|x| x.to_vec()).collect(),
+        Method::Variable | Method::Strict => vec![(0..p.last()).collect()],
+        _ => (0..p.last()).map(|i| vec![i]).collect(),
+    }
+}
+
+type Gates = Vec<(usize, usize)>;
+
+// Sort a binary column with at most k present keys. Return only the wires
+// that may be active. All discarded wires are known to be empty.
+fn bounded_sort(start: usize, n: usize, k: usize, gates: &mut Gates) -> Vec<usize> {
+    fn merge(mut a: Vec<usize>, mut b: Vec<usize>, k: usize, gates: &mut Gates) -> Vec<usize> {
+        a.truncate(k);
+        b.truncate(k);
+        if a.is_empty() {
+            return b;
+        }
+        if b.is_empty() {
+            return a;
+        }
+        if a.len() == 1 && b.len() == 1 {
+            gates.push((a[0], b[0]));
+            a.extend(b);
+            a.truncate(k);
+            return a;
+        }
+        // A run of t ones contributes ceil(t/2) to the even subproblem
+        // and floor(t/2) to the odd one. The two even counts combined
+        // exceed the odd counts by at most two.
+        let stride = |v: &[usize], offset| v.iter().skip(offset).step_by(2).copied().collect();
+        let even = merge(stride(&a, 0), stride(&b, 0), k / 2 + 1, gates);
+        let odd = merge(stride(&a, 1), stride(&b, 1), k / 2, gates);
+        let mut out = Vec::with_capacity(even.len() + odd.len());
+        for (i, &wire) in even.iter().enumerate() {
+            out.push(wire);
+            if let Some(&other) = odd.get(i) {
+                out.push(other);
+                if let Some(&next) = even.get(i + 1) {
+                    gates.push((other, next));
+                }
             }
         }
-        gates.extend(keep.into_iter().rev());
+        out.truncate(k);
+        out
     }
-    gates
+    if n <= 1 || k == 0 {
+        return (start..start + n.min(k)).collect();
+    }
+    let half = n / 2;
+    let a = bounded_sort(start, half, k, gates);
+    let b = bounded_sort(start + half, n - half, k, gates);
+    merge(a, b, k.min(n), gates)
 }
+
+// For a total between lo and hi, pair sorted halves in opposite order
+// over the first k = hi positions. All ANDs are zero. The ORs have one
+// contiguous gap of at most hi - lo zeros. Move them to the last positions,
+// one per residue class modulo the gap bound. Dualize for mostly full columns.
+fn column(n: usize, lo: usize, hi: usize) -> (Gates, Vec<usize>) {
+    let k = hi.min(n - lo);
+    let gap = hi - lo;
+    let half = n / 2;
+    if k > half {
+        return (selection(n, lo, hi, 1, 0), (0..n).collect());
+    }
+    let mut gates = vec![];
+    let mut order = bounded_sort(0, half, k, &mut gates);
+    let second = bounded_sort(half, n - half, k, &mut gates);
+    gates.extend(order.iter().copied().zip(second.into_iter().rev()));
+    if gap != 0 {
+        for i in 0..k - gap {
+            gates.push((order[i], order[i + gap]));
+        }
+        for i in k - gap + 1..k {
+            for j in (k - gap..i).rev() {
+                gates.push((order[j], order[j + 1]));
+            }
+        }
+    }
+    let mut rest = vec![true; n];
+    for &wire in &order {
+        rest[wire] = false;
+    }
+    order.extend((0..n).filter(|&i| rest[i]));
+    if k < hi {
+        for (a, b) in &mut gates {
+            std::mem::swap(a, b);
+        }
+        order.reverse();
+    }
+    (gates, order)
+}
+
+fn network(p: &Profile, group: &[usize]) -> Network {
+    let run = group.len();
+    let n = p.n * run;
+    let total = group
+        .iter()
+        .map(|&d| p.counts[..=d].iter().sum::<usize>())
+        .sum::<usize>()
+        + usize::from(p.method.variable()) * variable::EXTRA;
+    let mut gates = vec![];
+    let mut ends = vec![Complement::Public; n];
+    let (indices, count, run) = if p.method.variable() {
+        // Column d has its nominal prefix sum plus f[d] reachable keys.
+        // Sort columns separately and pool just their uncertain boundaries.
+        let mut indices = vec![];
+        let mut lo = 0;
+        for (d, &c) in p.counts[..p.last()].iter().enumerate() {
+            lo += c;
+            let hi = lo
+                + if d == variable::MOBILE {
+                    0
+                } else {
+                    variable::LIMIT
+                };
+            let index = |i| i * run + (p.last() - 1 - d);
+            let (comparators, order) = column(p.n, lo, hi);
+            for (i, j) in comparators {
+                gates.push((index(i), index(j)));
+            }
+            for &i in &order[..lo] {
+                ends[index(i)] = Complement::Secret;
+            }
+            indices.extend(order[lo..hi].iter().copied().map(index));
+        }
+        (indices, variable::EXTRA, variable::LIMIT)
+    } else {
+        ((0..n).collect(), total, run)
+    };
+    // With a fixed total, a missing key at index i of one sorted half is
+    // certified by an available key at count - 1 - i in the other half.
+    let n = indices.len();
+    let cut = n / 2;
+    for (start, size, other) in [(0, cut, cut), (cut, n - cut, 0)] {
+        let lo = count.saturating_sub(n - size);
+        let hi = count.min(size);
+        for (i, j) in selection(size, lo, hi, run, start) {
+            gates.push((indices[start + i], indices[start + j]));
+        }
+        for i in 0..hi {
+            ends[indices[start + i]] = if i < lo {
+                Complement::Secret
+            } else {
+                Complement::From(indices[other + count - 1 - i])
+            };
+        }
+    }
+    Network {
+        count: total,
+        gates,
+        ends,
+    }
+}
+
+// Partition the digit range into runs of equal wire values. Every wire
+// starts at zero, so consecutive runs select alternating labels.
+fn intervals(p: &Profile) -> Vec<Vec<(usize, usize)>> {
+    let mut runs = vec![vec![]; p.width()];
+    for (bit, ranges) in runs.iter_mut().enumerate() {
+        let mut lo = 0;
+        for d in 1..=p.last() {
+            if (p.wire_digit(d) ^ p.wire_digit(d - 1)) & (1 << bit) != 0 {
+                ranges.push((lo, d - 1));
+                lo = d;
+            }
+        }
+        ranges.push((lo, p.last()));
+    }
+    runs
+}
+
+/// Three rows per threshold comparator and one per digit-bit interval.
+pub(crate) fn table_rows(p: &Profile) -> usize {
+    let gates: usize = groups(p).iter().map(|g| network(p, g).gates.len()).sum();
+    let rows: usize = intervals(p).iter().map(Vec::len).sum();
+    3 * gates + p.n * rows
+}
+
 struct Tape<'a> {
     data: Vec<Key>,
     source: &'a [Key],
@@ -114,13 +301,12 @@ impl Tape<'_> {
 fn threshold(
     prefix: &[u8],
     mut pos: Vec<Option<Key>>,
-    count: usize,
-    run: usize,
+    net: Network,
     seed: Option<&Key>,
     t: &mut Tape,
 ) -> Result<Vec<Option<Key>>> {
     let n = pos.len();
-    let gates = selection(n, count, run);
+    let Network { count, gates, ends } = net;
     let mut history = Vec::with_capacity(gates.len());
     for (g, (i, j)) in gates.into_iter().enumerate() {
         let id = idx(g);
@@ -132,29 +318,25 @@ fn threshold(
         pos[j] = a.zip(b).map(|(x, y)| hash(&[prefix, &id, b"l", &x, &y]));
         history.push((i, j, a, b));
     }
-    let cut = n / 2;
     if seed.is_none() {
         ensure!(
-            pos.iter().flatten().count() == count
-                && [&pos[..cut], &pos[cut..]]
-                    .iter()
-                    .all(|part| part.windows(2).all(|w| w[0].is_some() || w[1].is_none())),
+            pos.iter().flatten().count() == count,
             "incorrect cardinality"
         );
     }
-    let mut zeros = vec![];
-    for (size, other) in [(cut, cut), (n - cut, 0)] {
-        for i in 0..size {
-            let e = idx(zeros.len());
-            let z = if i < count.saturating_sub(n - size) {
-                seed.map(|s| hash(&[prefix, b"E", &e, b"S", s]))
-            } else if i >= count.min(size) {
-                Some(hash(&[prefix, b"E", &e, b"P"]))
-            } else {
-                pos[other + count - 1 - i].map(|k| hash(&[prefix, b"E", &e, b"C", &k]))
-            };
-            zeros.push(z);
-        }
+    let mut zeros = Vec::with_capacity(n);
+    for (i, end) in ends.into_iter().enumerate() {
+        let e = idx(i);
+        let z = match end {
+            Complement::Secret => seed.map(|s| hash(&[prefix, b"E", &e, b"S", s])),
+            Complement::Public => Some(hash(&[prefix, b"E", &e, b"P"])),
+            Complement::From(j) => pos[j].map(|k| hash(&[prefix, b"E", &e, b"C", &k])),
+        };
+        ensure!(
+            seed.is_some() || z.is_some() != pos[i].is_some(),
+            "incorrect threshold boundary"
+        );
+        zeros.push(z);
     }
     for (g, (i, j, a, b)) in history.into_iter().enumerate().rev() {
         let id = idx(g);
@@ -179,11 +361,7 @@ fn translate(
     seed: Option<&Key>,
     t: &mut Tape,
 ) -> Result<Vec<Key>> {
-    let groups: Vec<Vec<usize>> = if p.method == Method::Mixed {
-        GROUPS.iter().map(|x| x.to_vec()).collect()
-    } else {
-        (0..p.last()).map(|i| vec![i]).collect()
-    };
+    let groups = groups(p);
     let hist: Vec<_> = p.counts.iter().flat_map(|&c| idx(c)).collect();
     let sort = hash(&[b"Clementine/sorting-translation/v1", ctx, &hist]);
     let code: Vec<u8> = if p.method == Method::Mixed {
@@ -192,6 +370,10 @@ fn translate(
             .chain(PAIRS.into_iter().flat_map(|(u, v, d)| [u, v, d]))
             .map(|k| k as u8)
             .collect()
+    } else if p.method.variable() {
+        b"variable-gray/v1".to_vec()
+    } else if matches!(p.method, Method::Short { .. }) {
+        b"short-gray/v1".to_vec()
     } else {
         vec![]
     };
@@ -208,10 +390,6 @@ fn translate(
     ]);
     let mut zeros = vec![vec![]; p.last()];
     for (ix, g) in groups.iter().enumerate() {
-        let count = g
-            .iter()
-            .map(|&d| p.counts[..=d].iter().sum::<usize>())
-            .sum();
         let mut desc = g.clone();
         desc.sort_unstable_by(|a, b| b.cmp(a));
         let pos = keys
@@ -219,19 +397,18 @@ fn translate(
             .flat_map(|row| desc.iter().map(|&d| row[d]))
             .collect();
         let prefix = [&base[..], b"T", &(ix as u16).to_be_bytes()].concat();
-        let flat = threshold(&prefix, pos, count, g.len(), seed, t)?;
+        let flat = threshold(&prefix, pos, network(p, g), seed, t)?;
         for (j, &k) in desc.iter().enumerate() {
             zeros[k] = flat[j..].iter().step_by(g.len()).copied().collect();
         }
     }
+    let runs = intervals(p);
     let mut active = vec![];
     for (i, row) in keys.iter().enumerate() {
-        for bit in 0..p.width() {
-            for run in 0..=(p.last() >> bit) {
-                let selected = pairs.is_none() && run == ds[i] >> bit;
+        for (bit, ranges) in runs.iter().enumerate() {
+            for (run, &(lo, hi)) in ranges.iter().enumerate() {
+                let selected = pairs.is_none() && (lo..=hi).contains(&ds[i]);
                 let pad = if pairs.is_some() || selected {
-                    let lo = run << bit;
-                    let hi = (((run + 1) << bit) - 1).min(p.last());
                     let upper = row[hi].context("missing upper key")?;
                     let lower = if lo > 0 {
                         Some(zeros[lo - 1][i].context("missing complementary key")?)
@@ -271,6 +448,7 @@ pub fn generate(
         .enumerate()
         .map(|(i, row)| {
             row.iter()
+                .skip(p.prefix())
                 .enumerate()
                 .map(|(d, k)| Some(node(ctx, i, d, k)))
                 .collect()
@@ -295,6 +473,16 @@ pub fn recover(
     table: &[Key],
     op: &Opening,
 ) -> Result<Vec<Key>> {
+    ensure!(
+        op.digits.len() == p.n
+            && op.suffix.len() == p.n
+            && op
+                .digits
+                .iter()
+                .zip(&op.suffix)
+                .all(|(&d, row)| { d <= p.last() && row.len() == p.last() + 1 - d }),
+        "opening does not match converter dimensions"
+    );
     let mut keys = vec![];
     for (i, row) in op.suffix.iter().enumerate() {
         let mut v = vec![None; op.digits[i]];
@@ -317,8 +505,30 @@ pub fn recover(
 }
 #[cfg(test)]
 mod tests {
-    use super::GROUPS;
-    use crate::codec::mixed_counts;
+    use super::{GROUPS, intervals};
+    use crate::codec::{Method, Profile, mixed_counts};
+
+    #[test]
+    fn gray_intervals_release_the_digit_bits_once() {
+        let p = Profile::new(Method::Variable).unwrap();
+        let runs = intervals(&p);
+        assert_eq!(
+            runs.iter().map(Vec::len).sum::<usize>(),
+            p.width() + p.last()
+        );
+        for d in 0..=p.last() {
+            let gray = p.wire_digit(d);
+            assert_eq!(gray.count_ones() as usize % 2, d % 2);
+            for (bit, intervals) in runs.iter().enumerate() {
+                let mut hits = intervals
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &(lo, hi))| lo <= d && d <= hi);
+                assert_eq!(hits.next().unwrap().0 & 1, (gray >> bit) & 1);
+                assert!(hits.next().is_none());
+            }
+        }
+    }
 
     #[test]
     fn pooled_cardinalities_are_invariant_under_each_mixed_toggle() {
@@ -339,6 +549,35 @@ mod tests {
         let initial = cardinalities(0);
         for bit in 0..15 {
             assert_eq!(cardinalities(1 << bit), initial);
+        }
+    }
+
+    #[test]
+    fn bounded_columns_sort_every_small_binary_input() {
+        for n in 1usize..=12 {
+            for lo in 0..=n {
+                for hi in lo..=n.min(lo + crate::variable::LIMIT) {
+                    let (gates, order) = super::column(n, lo, hi);
+                    let mut sorted = order.clone();
+                    sorted.sort_unstable();
+                    assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+                    for input in 0..1usize << n {
+                        let count = input.count_ones() as usize;
+                        if !(lo..=hi).contains(&count) {
+                            continue;
+                        }
+                        let mut v = input;
+                        for &(i, j) in &gates {
+                            if (v >> i) & 1 == 0 && (v >> j) & 1 != 0 {
+                                v ^= (1 << i) | (1 << j);
+                            }
+                        }
+                        for (i, &wire) in order.iter().enumerate() {
+                            assert_eq!((v >> wire) & 1, usize::from(i < count));
+                        }
+                    }
+                }
+            }
         }
     }
 }

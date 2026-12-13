@@ -1,6 +1,7 @@
-//! Constant-composition, mixed-stage and small lexicographic Winternitz placements.
-use crate::{Key, hash, random_key};
+//! Fixed and variable composition, mixed-stage and direct Winternitz placements.
+use crate::{Key, hash, random_key, variable};
 use anyhow::{Result, bail, ensure};
+use bitcoin::blockdata::constants::MAX_SCRIPT_ELEMENT_SIZE;
 use num_bigint::BigUint as Big;
 use num_integer::Integer;
 use num_traits::{One, ToPrimitive, Zero};
@@ -80,11 +81,53 @@ pub enum Method {
     Radix(usize),
     Mixed,
     Direct(usize),
+    Variable,
+    /// Same codebook with an explicit 32-byte guard on every raw opening.
+    Strict,
+    Short {
+        opened: usize,
+        omitted: usize,
+        max_steps: usize,
+        strict: bool,
+    },
+}
+impl Method {
+    pub fn variable(self) -> bool {
+        matches!(self, Self::Variable | Self::Strict)
+    }
+    pub fn mirrored(self) -> bool {
+        self.variable() || self == Self::Radix(101)
+    }
+    pub(crate) fn gray(self) -> bool {
+        self.variable() || matches!(self, Self::Short { .. })
+    }
+    pub(crate) fn guard(self) -> bool {
+        !matches!(self, Self::Variable | Self::Short { strict: false, .. })
+    }
+}
+
+// The next occurrence of distance d multiplies the histogram denominator
+// by k and costs h = ceil((d+1)/2) hash opcodes. At 16 WU/bit the marginal
+// penalty is log2(k) + h/16. Compare k^16 * 2^h exactly. The first 308
+// occurrences need fewer than 16 copies of any one distance.
+static DISTANCES: LazyLock<Vec<usize>> = LazyLock::new(|| {
+    let mut candidates: Vec<_> = (1..=99)
+        .flat_map(|d| (1u128..=16).map(move |k| (k.pow(16) << ((d + 2) / 2), d)))
+        .collect();
+    candidates.sort_unstable();
+    candidates.into_iter().take(308).map(|(_, d)| d).collect()
+});
+pub(crate) fn distances(max_steps: usize) -> impl Iterator<Item = usize> {
+    DISTANCES.iter().copied().filter(move |&d| d < max_steps)
 }
 impl std::str::FromStr for Method {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
-        let m = if s == "mixed" {
+        let m = if s == "variable" {
+            Self::Variable
+        } else if s == "strict" {
+            Self::Strict
+        } else if s == "mixed" {
             Self::Mixed
         } else if let Some(v) = s.strip_prefix("d") {
             Self::Direct(v.parse()?)
@@ -104,6 +147,35 @@ pub struct Profile {
 }
 impl Profile {
     pub fn new(method: Method) -> Result<Self> {
+        if let Method::Short {
+            opened: m,
+            omitted: r,
+            max_steps,
+            ..
+        } = method
+        {
+            ensure!(
+                (2..=100).contains(&max_steps)
+                    && (1..=DISTANCES.len()).contains(&m)
+                    && (1..=382 - m).contains(&r),
+                "invalid short roster"
+            );
+            let selected: Vec<_> = distances(max_steps).take(m).collect();
+            ensure!(selected.len() == m, "insufficient chain distances");
+            let last = *selected.iter().max().unwrap();
+            let mut counts = vec![0; last + 1];
+            counts[last] = r;
+            for d in selected {
+                counts[last - d] += 1;
+            }
+            let bits = space(&counts).bits() as usize - 1;
+            return Ok(Self {
+                method,
+                counts,
+                n: m + r,
+                bits,
+            });
+        }
         let groups: &[(usize, usize)] = match method {
             Method::Radix(16) => &[(2, 10), (3, 5), (21, 1)],
             Method::Radix(25) => &[(1, 15), (2, 7), (3, 2), (14, 1)],
@@ -128,6 +200,7 @@ impl Profile {
             Method::Direct(19) => &[(1, 7), (3, 1)],
             Method::Direct(20) => &[(1, 7), (4, 1)],
             Method::Mixed => &[],
+            Method::Variable | Method::Strict => variable::GROUPS,
             _ => bail!("unsupported Winternitz profile {method:?}"),
         };
         let counts = if method == Method::Mixed {
@@ -141,6 +214,7 @@ impl Profile {
         let bits = match method {
             Method::Direct(k) => k,
             Method::Mixed => 160,
+            Method::Variable | Method::Strict => variable::bits(),
             _ => (space(&counts).bits() as usize - 1) / 8 * 8,
         };
         Ok(Self {
@@ -153,8 +227,34 @@ impl Profile {
     pub fn last(&self) -> usize {
         self.counts.len() - 1
     }
+    /// The variable profile hashes the raw item once to obtain a full-width
+    /// node before checking the remaining distance to the endpoint.
+    pub fn prefix(&self) -> usize {
+        usize::from(self.method.variable() || matches!(self.method, Method::Short { .. }))
+    }
+    pub fn witness_items(&self) -> usize {
+        2 * (self.n - self.counts[self.last()])
+            + usize::from(self.method.variable()) * variable::SHIFTS
+    }
+    pub fn verification_hashes(&self) -> usize {
+        self.counts[..self.last()]
+            .iter()
+            .enumerate()
+            .map(|(d, &count)| count * (self.last() + self.prefix() - d))
+            .sum::<usize>()
+            + usize::from(self.method.variable()) * variable::EXTRA
+    }
     pub fn width(&self) -> usize {
         self.last().ilog2() as usize + 1
+    }
+    /// The reflected Gray code flips just one wire between adjacent digits.
+    /// Its bit parity is the low bit of the original digit.
+    pub fn wire_digit(&self, digit: usize) -> usize {
+        if self.method.gray() {
+            digit ^ (digit >> 1)
+        } else {
+            digit
+        }
     }
     pub fn groups(&self) -> impl DoubleEndedIterator<Item = (usize, usize)> {
         let mut n = self.n;
@@ -169,6 +269,9 @@ impl Profile {
             .into_iter()
     }
     pub fn decode(&self, mask: usize, digits: &[usize]) -> Result<Big> {
+        if self.method.variable() {
+            return variable::decode(self, digits);
+        }
         let hist = if self.method == Method::Mixed {
             ensure!(mask < 1 << 15, "mixed class");
             mixed_counts(mask)
@@ -214,6 +317,9 @@ impl Profile {
         Ok(result)
     }
     pub fn encode(&self, mut rank: Big) -> Result<(usize, Vec<usize>)> {
+        if self.method.variable() {
+            return Ok((0, variable::encode(rank, self)?));
+        }
         if self.method == Method::Mixed || matches!(self.method, Method::Direct(_)) {
             let (mask, mut c) = if self.method == Method::Mixed {
                 ensure!(rank < *OFFSETS.last().unwrap(), "rank outside classes");
@@ -277,13 +383,13 @@ impl Signer {
         let chains: Keys = (0..profile.n)
             .map(|_| {
                 let mut row = vec![random_key()];
-                for _ in 0..profile.last() {
+                for _ in 0..profile.last() + profile.prefix() {
                     row.push(hash(&[row.last().unwrap()]));
                 }
                 row
             })
             .collect();
-        let ends = chains.iter().map(|r| r[profile.last()]).collect();
+        let ends = chains.iter().map(|r| *r.last().unwrap()).collect();
         Self {
             profile,
             chains,
@@ -298,9 +404,9 @@ impl Signer {
         );
         let (mask, digits) = self.profile.encode(value)?;
         let fw = self.witness(mask, &digits, false);
-        if mirror && self.profile.method == Method::Radix(101) {
+        if mirror && self.profile.method.mirrored() {
             let rw = self.witness(mask, &digits, true);
-            let cost = |w: &Witness| w.iter().step_by(2).map(Vec::len).sum::<usize>();
+            let cost = |w: &Witness| w.iter().map(Vec::len).sum::<usize>();
             if cost(&rw) + 32 < cost(&fw) {
                 return Ok((rw, true));
             }
@@ -310,6 +416,30 @@ impl Signer {
     pub(crate) fn witness(&self, mask: usize, digits: &[usize], reverse: bool) -> Witness {
         let p = &self.profile;
         let mut pool: Vec<_> = (0..p.n).collect();
+        if p.method.variable() {
+            // Consume the very same rows in either leaf. At pool length n,
+            // the two selector values then sum to n-1, including duplicates.
+            let mut take = |d: usize| {
+                let pos = pool.iter().position(|&i| digits[i] == d).unwrap();
+                let s = if reverse { pool.len() - 1 - pos } else { pos };
+                (scriptnum(s), self.chains[pool.remove(pos)][d].to_vec())
+            };
+            let shifts = variable::selectors(p, digits).unwrap();
+            let mut w = Vec::with_capacity(p.witness_items());
+            let mut nodes = vec![vec![]; variable::MOBILE];
+            for (i, d) in variable::order(&shifts).unwrap() {
+                let (pos, node) = take(d);
+                w.push(pos);
+                nodes[i] = node;
+            }
+            w.extend(nodes);
+            w.extend(shifts);
+            for d in variable::fixed(p) {
+                let (pos, node) = take(d);
+                w.extend([pos, node]);
+            }
+            return w;
+        }
         if reverse {
             pool.reverse();
         }
@@ -339,7 +469,7 @@ pub fn scriptnum(n: usize) -> Vec<u8> {
     let len = (usize::BITS - n.leading_zeros() + 8) / 8;
     n.to_le_bytes()[..len as usize].to_vec()
 }
-fn selector(raw: &[u8]) -> Result<i64> {
+pub(crate) fn selector(raw: &[u8]) -> Result<i64> {
     ensure!(raw.len() <= 4, "selector too wide");
     let mut v = 0i64;
     for (i, &b) in raw.iter().enumerate() {
@@ -357,27 +487,25 @@ pub struct Opening {
 }
 pub fn open(p: &Profile, ends: &[Key], w: &[Vec<u8>], reverse: bool) -> Result<Opening> {
     ensure!(
-        ends.len() == p.n && w.len() == 2 * (p.n - p.counts[p.last()]),
+        ends.len() == p.n && w.len() == p.witness_items(),
         "wrong witness shape"
     );
     ensure!(
-        !reverse || p.method == Method::Radix(101),
+        !reverse || p.method.mirrored(),
         "unexpected reversed roster"
     );
     let mut pool: Vec<_> = (0..p.n).collect();
     if reverse {
         pool.reverse();
     }
-    let mut items = w.as_chunks::<2>().0.iter();
-    let mut take = |second: bool| -> Result<(usize, Key)> {
-        let pair = items.next().unwrap();
-        let s = selector(&pair[0])?;
+    let mut select = |raw: &[u8], second: bool| -> Result<usize> {
+        let s = selector(raw)?;
         let i = if second { s.max(2) - 2 } else { s };
         ensure!(
             i >= 0 && (i as usize) < pool.len(),
             "selector outside roster"
         );
-        Ok((pool.remove(i as usize), pair[1].as_slice().try_into()?))
+        Ok(pool.remove(i as usize))
     };
     let mut digits = vec![p.last(); p.n];
     let mut suffix: Vec<_> = ends.iter().map(|&e| vec![e]).collect();
@@ -391,8 +519,37 @@ pub fn open(p: &Profile, ends: &[Key], w: &[Vec<u8>], reverse: bool) -> Result<O
         suffix[i] = row;
         Ok(())
     };
+    let node = |raw: &[u8]| -> Result<Key> {
+        ensure!(
+            raw.len() <= MAX_SCRIPT_ELEMENT_SIZE,
+            "oversized witness element"
+        );
+        if p.method.guard() {
+            ensure!(raw.len() == 32, "wrong opening width");
+        }
+        if p.prefix() != 0 {
+            Ok(hash(&[raw]))
+        } else {
+            Ok(raw.try_into()?)
+        }
+    };
     let mut mask = 0;
-    if p.method == Method::Mixed {
+    if p.method.variable() {
+        let (indices, w) = w.split_at(variable::MOBILE);
+        let (nodes, w) = w.split_at(variable::MOBILE);
+        let (shifts, fixed) = w.split_at(variable::SHIFTS);
+        for (raw, (i, d)) in indices.iter().zip(variable::order(shifts)?) {
+            check(select(raw, false)?, node(&nodes[i])?, d)?;
+        }
+        for (pair, d) in fixed.as_chunks::<2>().0.iter().zip(variable::fixed(p)) {
+            check(select(&pair[0], false)?, node(&pair[1])?, d)?;
+        }
+    } else if p.method == Method::Mixed {
+        let mut items = w.as_chunks::<2>().0.iter();
+        let mut take = |second: bool| -> Result<(usize, Key)> {
+            let pair = items.next().unwrap();
+            Ok((select(&pair[0], second)?, pair[1].as_slice().try_into()?))
+        };
         for d in FIXED {
             let (i, k) = take(false)?;
             check(i, k, d)?;
@@ -410,11 +567,12 @@ pub fn open(p: &Profile, ends: &[Key], w: &[Vec<u8>], reverse: bool) -> Result<O
             check(h, y, v + shift)?;
         }
     } else {
-        for (d, (_, c)) in p.groups().enumerate() {
-            for _ in 0..c {
-                let (i, k) = take(false)?;
-                check(i, k, d)?;
-            }
+        let ds = p
+            .groups()
+            .enumerate()
+            .flat_map(|(d, (_, c))| std::iter::repeat_n(d, c));
+        for (pair, d) in w.as_chunks::<2>().0.iter().zip(ds) {
+            check(select(&pair[0], false)?, node(&pair[1])?, d)?;
         }
     }
     let rank = p.decode(mask, &digits)?;

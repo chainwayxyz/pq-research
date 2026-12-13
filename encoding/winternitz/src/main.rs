@@ -9,7 +9,7 @@ use std::{
 use winternitz::{
     codec::{Method, Profile, Signer, open},
     direct,
-    plan::{BLOCK_BUDGET, Layout, STANDARD, logical_value, plan, totals},
+    plan::{BLOCK_BUDGET, Layout, STANDARD, logical_value, plan, resources, totals},
     replay::{Translation, replay},
 };
 
@@ -27,18 +27,22 @@ enum Command {
     Size {
         #[arg(required = true)]
         bytes: Vec<usize>,
-        /// mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
-        #[arg(long, default_value = "mirror")]
+        /// variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
+        #[arg(long, default_value = "variable")]
         method: Layout,
         #[arg(long)]
         direct_miner: bool,
-        /// Number of copies for the direct dictionary storage and query bound.
+        /// Count chain nodes and price public converter material without generating any keys.
+        #[arg(long)]
+        details: bool,
+        /// Number of verifier copies for storage and the direct dictionary query bound.
         #[arg(long, default_value_t = 1)]
         copies: usize,
     },
     /// Generate the public converter and authenticate the labels for one exact-width slot.
     Convert {
-        #[arg(long, default_value = "101")]
+        /// variable and strict use a final-slot roster for a short payload.
+        #[arg(long, default_value = "variable")]
         method: Method,
         #[arg(long)]
         payload: Option<PathBuf>,
@@ -50,8 +54,8 @@ enum Command {
         proof: PathBuf,
         #[arg(long)]
         bin_dir: PathBuf,
-        /// mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
-        #[arg(long, default_value = "mirror")]
+        /// variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
+        #[arg(long, default_value = "variable")]
         method: Layout,
         #[arg(long)]
         direct_miner: bool,
@@ -71,6 +75,7 @@ fn main() -> Result<()> {
             bytes,
             method,
             direct_miner,
+            details,
             copies,
         } => {
             ensure!(copies > 0, "copies must be positive");
@@ -82,28 +87,32 @@ fn main() -> Result<()> {
                 )?;
                 let (tx, wu, vb) = totals(&plan);
                 println!(
-                    "{n} proof B, {} labels per copy, {tx} Assert tx, {wu} WU, {vb} vB upper budget",
-                    8 * n
+                    "{n} proof B, {} labels per copy, {tx} Assert tx, {wu} WU, {vb} vB upper budget ({:.5} vB/B)",
+                    8 * n,
+                    vb as f64 / n as f64
                 );
-                if plan
+                let direct_only = plan
                     .iter()
                     .flatten()
-                    .all(|i| matches!(i.method, Method::Direct(_)))
-                {
-                    let mut public = 0u128;
-                    for i in plan.iter().flatten() {
-                        let Method::Direct(k) = i.method else {
-                            unreachable!()
-                        };
-                        for s in &i.slots {
-                            public += direct::table_size(k, s.bits)? as u128;
-                        }
+                    .all(|i| matches!(i.method, Method::Direct(_)));
+                if details || direct_only || copies > 1 {
+                    let r = resources(&plan)?;
+                    if details {
+                        println!("{} slots, {} chain nodes", r.slots, r.chain_nodes);
                     }
-                    println!(
-                        "{} public converter B for {copies} copies, component bound at 2^100 queries {:.7e}",
-                        public * copies as u128,
-                        direct::query_bound(&plan, copies, 100)?
-                    );
+                    let total = r
+                        .bytes_per_copy
+                        .checked_mul(copies as u128)
+                        .context("converter byte count overflow")?;
+                    let unit = if copies == 1 { "copy" } else { "copies" };
+                    print!("{total} public converter B for {copies} {unit}");
+                    if direct_only {
+                        print!(
+                            ", component bound at 2^100 queries {:.7e}",
+                            direct::query_bound(&plan, copies, 100)?
+                        );
+                    }
+                    println!();
                 }
             }
         }
@@ -113,7 +122,7 @@ fn main() -> Result<()> {
             repeats,
         } => {
             ensure!(repeats > 0, "repeats must be positive");
-            let profile = Profile::new(method)?;
+            let mut profile = Profile::new(method)?;
             let (value, width) = if let Some(path) = payload {
                 let data = fs::read(path)?;
                 let width = data.len().checked_mul(8).context("payload too long")?;
@@ -121,6 +130,19 @@ fn main() -> Result<()> {
                     width > 0 && width <= profile.bits,
                     "input must fit one slot"
                 );
+                if method.variable() {
+                    let layout = if method == Method::Strict {
+                        Layout::Strict
+                    } else {
+                        Layout::Variable
+                    };
+                    let input = plan(data.len(), layout, STANDARD)?;
+                    // A multi-slot legacy fallback can be cheaper for the
+                    // strict layout. This command measures a single slot.
+                    if input.len() == 1 && input[0].len() == 1 {
+                        profile = Profile::new(input[0][0].method)?;
+                    }
+                }
                 (BigUint::from_bytes_be(&data), width)
             } else {
                 let data: Vec<u8> = (0..profile.bits.div_ceil(8))
@@ -147,7 +169,8 @@ fn main() -> Result<()> {
                 let labels = conv.recover(&opening)?;
                 eval.push(t.elapsed());
                 ensure!(
-                    labels.len() == width && logical_value(&opening.rank, method, width)? == value,
+                    labels.len() == width
+                        && logical_value(&opening.rank, profile.method, width)? == value,
                     "converter disagrees"
                 );
             }
@@ -188,8 +211,14 @@ fn main() -> Result<()> {
                 all_slots,
             )?;
             println!(
-                "{} proof B, {} Assert tx, {} WU, {} vB, {} publication blocks, {} recovered labels",
-                r.bytes, r.txs, r.weight, r.vbytes, r.blocks, r.labels
+                "{} proof B, {} Assert tx, {} WU, {} vB ({:.5} vB/B), {} publication blocks, {} recovered labels",
+                r.bytes,
+                r.txs,
+                r.weight,
+                r.vbytes,
+                r.vbytes as f64 / r.bytes as f64,
+                r.blocks,
+                r.labels
             );
         }
     }

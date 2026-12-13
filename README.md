@@ -9,7 +9,9 @@
 - [Efficient Bitcoin encoding for Garbled STARK verifiers](encoding/README.md) measures the Bitcoin block space needed to publish those proof bytes and recover their garbled-circuit input labels.
 - [Efficient garbling of garbled STARK verifiers](garbling/README.md) studies the off-chain size of a garbled verifier, the time to generate it and the time to evaluate it.
 
-Our best full-transaction rate is **31.68353 vB per serialized proof byte** with mirrored radix-101 Winternitz. An **80 kB proof (80,000 bytes)** costs approximately **2.535 million vB**, or **about two and a half Bitcoin blocks**. The Rust calculator budgets **27 standard Assert transactions and at most 2,535,121 vB**. The garbled verifier consumes one ordered stream of **640,000 input labels** across those transactions. The last slot carries exactly the remaining proof bits. [Measurements and reproduction](encoding/README.md)
+The default [variable-composition Winternitz encoding](encoding/variable.md) budgets **29.55650 vB per serialized proof byte** in a full standard Assert. For **80,000 proof bytes**, the exact upper budget is **2,364,921 vB in 26 transactions**. This saves 170,200 vB compared with the earlier mirrored radix-101 layout. The verifier consumes one ordered stream of **640,000 authenticated 32-byte labels**.
+
+Both new layouts keep the original SHA-256 chain sizes. The default hashes each raw opening to a full-width node before translation. Use `--method strict` to also check each raw opening’s 32-byte length in Script, at **30.71657 vB/B**. The dense converter and verifier still lack an end-to-end post-quantum security reduction. [Measurements and reproduction](encoding/README.md)
 
 ```sh
 cargo run --release --locked -- size 80000
