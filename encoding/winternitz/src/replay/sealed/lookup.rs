@@ -57,7 +57,7 @@ pub(super) fn setup(bits: usize) -> Result<Setup> {
 impl Book {
     fn root(&self) -> Root {
         let mut h = Sha512::new();
-        h.update(b"pq-research/sealed-direct/v1/manifest");
+        h.update(b"pq-research/sealed-direct/v2/manifest");
         h.update(self.ctx);
         h.update((self.bits as u64).to_be_bytes());
         h.update([BITS as u8]);

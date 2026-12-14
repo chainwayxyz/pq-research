@@ -115,8 +115,8 @@ def main():
     assert direct == (6, 1_601_814, 400_455)
     table, pairs = dictionary(BITS)
     short_table, short_pairs = dictionary(last)
-    public = full * (table + 4 * (1 << BITS)) + short_table + 4 * (1 << last)
-    assert public == 14_956_508_416
+    public = full * (table + (1 << BITS)) + short_table + (1 << last)
+    assert public == 13_746_628_864
     for name, (tx, wu, vb) in [('sealed', compact), ('sealed-direct', direct)]:
         assert vb < 25 * payload
         print(f'{name}   {tx} tx   {wu:,} WU   {vb:,} vB   {vb/payload:.5f} vB/B')

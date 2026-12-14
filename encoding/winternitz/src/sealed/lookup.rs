@@ -6,9 +6,11 @@ use anyhow::{Context, Result, ensure};
 use rand::{RngCore, rngs::OsRng};
 use sha2::{Digest, Sha512};
 
-const DOMAIN: &[u8] = b"pq-research/sealed-direct/v1";
+const DOMAIN: &[u8] = b"pq-research/sealed-direct/v2";
 pub const BITS: usize = 13;
-const TAG: usize = 4;
+// One byte narrows the candidates by a factor of 256 on average.
+// A match only saves lookup work. Each candidate must pass every lock.
+const TAG: usize = 1;
 
 const fn subtree(bits: usize) -> usize {
     if bits == 1 {
@@ -253,6 +255,18 @@ mod tests {
             secret[0] ^= 1;
             assert!(recover(&ctx, 0, width, &tape, &secret).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_openings_fail_even_if_both_label_paths_authenticate() -> Result<()> {
+        let ctx = [4; 32];
+        // A deliberately malformed setup repeats a left master key.
+        let master = Master(vec![[[5; 32]; 2], [[7; 32], [9; 32]]]);
+        let mut tape = vec![];
+        master.table(&ctx, 0, 2, &mut tape)?;
+        let err = recover(&ctx, 0, 2, &tape, &xor([5; 32], [7; 32])).unwrap_err();
+        assert_eq!(err.to_string(), "ambiguous direct opening");
         Ok(())
     }
 

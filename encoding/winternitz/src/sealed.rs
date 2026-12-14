@@ -668,7 +668,7 @@ mod tests {
             );
             assert!(vb < 25 * n);
         }
-        assert_eq!(lookup::public_bytes(640000, 1)?, 14_956_508_416);
+        assert_eq!(lookup::public_bytes(640000, 1)?, 13_746_628_864);
         Ok(())
     }
 
