@@ -13,7 +13,8 @@ use winternitz::{
         BLOCK_BUDGET, Layout, STANDARD, logical_value, pack_blocks, payload_size, plan,
         publication_blocks, resources, totals,
     },
-    replay::{Translation, replay},
+    replay::{Translation, replay, sealed},
+    sealed::Budget,
 };
 
 #[derive(Parser)]
@@ -30,12 +31,12 @@ enum Command {
     Size {
         #[arg(required_unless_present = "payload", conflicts_with = "payload")]
         bytes: Vec<usize>,
-        /// Read a local proof file and print its exact signed size and upper budget.
+        /// Read a local proof file. Sealed release sizes depend on fresh randomness.
         #[arg(long)]
         payload: Option<PathBuf>,
-        /// compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
+        /// sealed, compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
         #[arg(long, default_value = "compact")]
-        method: Layout,
+        method: String,
         #[arg(long)]
         direct_miner: bool,
         /// Allow extra standard transactions to reduce the number of publication blocks.
@@ -63,9 +64,9 @@ enum Command {
         proof: PathBuf,
         #[arg(long)]
         bin_dir: PathBuf,
-        /// compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
+        /// sealed, compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
         #[arg(long, default_value = "compact")]
-        method: Layout,
+        method: String,
         #[arg(long)]
         direct_miner: bool,
         /// Allow extra standard transactions to reduce the number of publication blocks.
@@ -81,6 +82,61 @@ enum Command {
         all_slots: bool,
     },
 }
+fn publication(
+    name: &str,
+    bytes: usize,
+    miner: bool,
+    pack: bool,
+) -> Result<(Layout, Option<Budget>)> {
+    if name != "sealed" {
+        return Ok((name.parse()?, None));
+    }
+    ensure!(
+        !miner && !pack,
+        "sealed uses standard commit, reveal and release transactions"
+    );
+    let budget = Budget::candidate(bytes)?;
+    if budget.is_none() {
+        println!(
+            "using compact-strict for this length to preserve the chain and transaction budgets"
+        );
+    }
+    Ok((Layout::CompactStrict, budget))
+}
+
+fn print_sealed(n: usize, b: &Budget, details: bool, copies: u128) -> Result<()> {
+    let (tx, wu, vb) = b.totals();
+    println!(
+        "{n} proof B, {} labels per copy, {tx} publication tx, {wu} WU, {vb} vB upper budget ({:.5} vB/B)",
+        n * 8,
+        vb as f64 / n as f64
+    );
+    println!(
+        "{} encrypted B, 1 commitment, {} carriers, 1 strict release (actual size depends on fresh keys)",
+        b.packet,
+        b.carriers.len()
+    );
+    if details || copies > 1 {
+        let r = resources(&b.inner)?;
+        let size = r
+            .bytes_per_copy
+            .checked_mul(copies)
+            .context("converter byte count overflow")?;
+        println!(
+            "{} inner slots, {} total chain nodes including release, {} mirrored nodes",
+            r.slots, b.nodes, b.original_nodes
+        );
+        println!("{size} public converter B across {copies} verifier copies");
+        println!(
+            "{} WU commitment, {} WU carriers, {} WU release ceiling",
+            b.parent_wu,
+            b.carriers.iter().map(|c| c.1).sum::<usize>(),
+            b.release_wu
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Size {
@@ -98,6 +154,11 @@ fn main() -> Result<()> {
                 bytes.push(data.len());
             }
             for n in bytes {
+                let (method, staged) = publication(&method, n, direct_miner, pack)?;
+                if let Some(b) = staged {
+                    print_sealed(n, &b, details, copies as u128)?;
+                    continue;
+                }
                 let plan = plan(
                     n,
                     method,
@@ -238,23 +299,43 @@ fn main() -> Result<()> {
             all_slots,
         } => {
             let data = fs::read(&proof)?;
-            let plan = plan(
-                data.len(),
-                method,
-                if direct_miner { BLOCK_BUDGET } else { STANDARD },
-            )?;
-            let plan = if pack { pack_blocks(plan)? } else { plan };
-            let r = replay(
-                &bin_dir,
-                &data,
-                &plan,
-                direct_miner,
-                recover_to.as_deref(),
-                labels_to.as_deref(),
-                all_slots,
-            )?;
+            let (method, staged) = publication(&method, data.len(), direct_miner, pack)?;
+            let sealed = staged.is_some();
+            let r = if let Some(b) = staged {
+                let result = sealed::replay(
+                    &bin_dir,
+                    &data,
+                    &b,
+                    recover_to.as_deref(),
+                    labels_to.as_deref(),
+                    all_slots,
+                )?;
+                let (tx, wu, vb) = b.totals();
+                ensure!(
+                    result.txs == tx && result.weight <= wu && result.vbytes <= vb,
+                    "publication exceeds sealed budget"
+                );
+                result
+            } else {
+                let plan = plan(
+                    data.len(),
+                    method,
+                    if direct_miner { BLOCK_BUDGET } else { STANDARD },
+                )?;
+                let plan = if pack { pack_blocks(plan)? } else { plan };
+                replay(
+                    &bin_dir,
+                    &data,
+                    &plan,
+                    direct_miner,
+                    recover_to.as_deref(),
+                    labels_to.as_deref(),
+                    all_slots,
+                )?
+            };
+            let phase = if sealed { "publication" } else { "Assert" };
             println!(
-                "{} proof B, {} Assert tx, {} WU, {} vB ({:.5} vB/B), {} publication blocks, {} recovered labels",
+                "{} proof B, {} {phase} tx, {} WU, {} vB ({:.5} vB/B), {} publication blocks, {} recovered labels",
                 r.bytes,
                 r.txs,
                 r.weight,

@@ -29,6 +29,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+pub mod sealed;
+
 struct Node {
     cli: PathBuf,
     flags: Vec<String>,
@@ -231,11 +233,19 @@ fn make_input(
     })
 }
 fn fund(node: &Node, mining: &str, addresses: &[&str]) -> Result<HashMap<String, OutPoint>> {
+    let payments: Vec<_> = addresses.iter().map(|&a| (a, 150_000)).collect();
+    fund_values(node, mining, &payments)
+}
+fn fund_values(
+    node: &Node,
+    mining: &str,
+    payments: &[(&str, u64)],
+) -> Result<HashMap<String, OutPoint>> {
     let mut coins = HashMap::new();
-    for chunk in addresses.chunks(75) {
+    for chunk in payments.chunks(75) {
         let outputs: serde_json::Map<_, _> = chunk
             .iter()
-            .map(|s| (s.to_string(), json!(0.0015)))
+            .map(|&(s, n)| (s.to_string(), json!(Amount::from_sat(n).to_btc())))
             .collect();
         let id = node.rpc(
             "sendmany",
@@ -255,7 +265,7 @@ fn fund(node: &Node, mining: &str, addresses: &[&str]) -> Result<HashMap<String,
             }
         }
     }
-    ensure!(coins.len() == addresses.len(), "incomplete funding roster");
+    ensure!(coins.len() == payments.len(), "incomplete funding roster");
     Ok(coins)
 }
 fn spend(inputs: &[(&PathSpend, &[Vec<u8>])], coins: &HashMap<String, OutPoint>) -> Transaction {
@@ -264,7 +274,9 @@ fn spend(inputs: &[(&PathSpend, &[Vec<u8>])], coins: &HashMap<String, OutPoint>)
         .map(|(s, w)| {
             let mut witness = TxWitness::from_slice(w);
             witness.push(&s.script);
-            witness.push(&s.control);
+            if !s.control.is_empty() {
+                witness.push(&s.control);
+            }
             TxIn {
                 previous_output: coins[&s.address],
                 script_sig: ScriptBuf::new(),

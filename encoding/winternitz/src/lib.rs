@@ -5,6 +5,7 @@ pub mod direct;
 pub mod plan;
 pub mod replay;
 pub mod script;
+pub mod sealed;
 pub mod translate;
 mod variable;
 

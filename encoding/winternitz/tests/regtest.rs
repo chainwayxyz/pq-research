@@ -125,3 +125,39 @@ fn packed_compact_strict_publication() -> Result<()> {
     assert_eq!(result.blocks, 2);
     Ok(())
 }
+
+#[test]
+#[ignore = "starts Bitcoin Core from CORE_BIN and checks all sealed converters"]
+fn sealed_confirmed_labels_with_short_tail() -> Result<()> {
+    let bin = PathBuf::from(std::env::var_os("CORE_BIN").context("set CORE_BIN")?);
+    let proof: Vec<_> = (0..2145).map(|i| (i * 133) as u8).collect();
+    let b = winternitz::sealed::Budget::candidate(proof.len())?.unwrap();
+    let tmp = tempfile::tempdir()?;
+    let recovered = tmp.path().join("recovered");
+    let labels = tmp.path().join("labels");
+    let result = winternitz::replay::sealed::replay(
+        &bin,
+        &proof,
+        &b,
+        Some(&recovered),
+        Some(&labels),
+        true,
+    )?;
+    let (txs, wu, vb) = b.totals();
+    assert_eq!(
+        (result.txs, result.blocks, result.labels),
+        (txs, 3, proof.len() * 8)
+    );
+    assert!(result.weight <= wu && result.vbytes <= vb && vb < 25 * proof.len());
+    assert_eq!(fs::read(recovered)?, proof);
+    let bytes = fs::read(labels)?;
+    assert_eq!(bytes.len(), proof.len() * 8 * 32);
+    for (i, k) in bytes.as_chunks::<32>().0.iter().enumerate() {
+        assert_eq!(
+            k[31] & 1,
+            proof[i / 8] >> (7 - i % 8) & 1,
+            "wire {i} is out of order"
+        );
+    }
+    Ok(())
+}
