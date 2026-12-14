@@ -61,6 +61,42 @@ def build():
 STAGES = build()
 
 
+def count_placements(window, limit=5):
+    """Count all digit vectors before carry rounding, starting at the root."""
+    pools = [382 - sum(NOMINAL[:d]) for d in range(100)]
+
+    @lru_cache(None)
+    def required(d, a):
+        # With a crossings at d, at least a - MOBILE[d] must continue.
+        # This minimum is monotone in a. At d=100 only zero is legal.
+        if d == 100:
+            return 0 if a == 0 else 145
+        return a + required(d + 1, max(0, a - MOBILE[d]))
+
+    @lru_cache(None)
+    def count(d, a, q):
+        if d == 100:
+            return int((a, q) == (0, 0))
+        if window:
+            x = 100 - d
+            start = min(113, max(0, x * (18500 - 36 * x) // 10000 - 17))
+            if not start <= q < start + 32:
+                return 0
+        # Distinct b give distinct counts for this digit. For each
+        # count, any subset of the free coordinates can be used.
+        ways = 0
+        for b in range(max(0, a - MOBILE[d]), min(limit, q) + 1):
+            if required(d + 1, b) > q:
+                break
+            ways += comb(pools[d] - a, NOMINAL[d] + b - a) * count(d + 1, b, q - b)
+        return ways
+
+    result = count(0, 0, 144)
+    count.cache_clear()
+    required.cache_clear()
+    return result
+
+
 def assign(digits, pool, d, k, index):
     """Unrank a colex subset by binary searching its last member first."""
     for t in range(k, 0, -1):
@@ -253,6 +289,12 @@ if __name__ == "__main__":
     )
     assert count.bit_length() - 1 == 2192
     print("Capacity 2144 bits per slot, upper bound 2192 for the same distances")
+    windowed = count_placements(True)
+    unrestricted_q = count_placements(False)
+    unrestricted = count_placements(False, limit=144)
+    assert 2**2144 <= (1180611172631 << 2104) <= windowed < 2**2145
+    assert 2**2145 <= unrestricted_q <= unrestricted < 2**2146
+    print("Exact capacity is 2144 bits with the window and 2145 even with arbitrary crossings")
     for value in [0, 1, (1 << 2144) - 1, int.from_bytes(bytes(range(256)) + bytes(range(12)), "big")]:
         print("Digit SHA256 and input weight", sha256(bytes(place(value)[0])).hexdigest(), full(value))
     check("Counter", (bytes(range(256)) * 313)[:80000],

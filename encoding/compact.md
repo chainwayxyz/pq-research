@@ -64,6 +64,12 @@ This window limits lookup table sizes. Its coefficients are a design choice. The
 
 The shifts total 2,104 bits and $C_0(0,144)=1{,}180{,}611{,}172{,}631>2^{40}$. The funded range admits exactly the first $2^{2144}$ ranks for a full slot. A partial slot has its own width. Script checks the chain relations and enforces the total work. The decoder also checks the crossing constraints, window, buckets and funded range. A Script-valid assignment can still lie outside the codebook.
 
+### Maximum payload for this profile
+
+**The current profile already fits the maximum of 268 whole bytes per slot.** The [independent counter](check_compact.py) starts at the root and sums over all subsets and transitions using unbounded integers and no shifts. Different transitions have different digit multiplicities, so these branches are disjoint. With the window and crossing limit, the count lies in $[2^{2144},2^{2145})$. Rounding the carries therefore costs no whole payload bit.
+
+Removing the 32-value window raises the count to at least $2^{2145}$. Even after also removing the five-crossing cap, the count stays below $2^{2146}$. To verify this, permit every crossing from 0 to 144, since the sum is 144. At a boundary with $a$ crossings at least $\max(0,a-m_d)$ must continue to the next boundary. Applying this rule repeatedly gives the minimum remaining work and lets the counter skip impossible branches. This relaxation includes every redistribution of the extra hashes over the same 120 movable openings. Carrying 269 whole bytes would require 2,152 bits. A different nominal histogram, set of movable openings or work sum requires a new count.
+
 ## Three precommitted presentations
 
 All leaves start with the same 120 movable openings. Hash each to its nominal distance, then use `OP_ROLL` to bring selected digests to the top for extra steps. The ordered list of step lengths is a Script constant. The witness supplies indices.
