@@ -101,6 +101,18 @@ impl Master {
         Self(keys)
     }
 
+    /// Commit the ordered public locks separately so a small receipt can
+    /// authenticate all active labels without shipping the dictionary.
+    pub fn lock_digest(&self, ctx: &Key) -> [u8; 64] {
+        let mut locks = Sha512::new();
+        for (pos, pair) in self.0.iter().enumerate() {
+            for (choice, k) in pair.iter().enumerate() {
+                locks.update(hash(&[&label(ctx, pos, choice, 0, k)]));
+            }
+        }
+        locks.finalize().into()
+    }
+
     pub fn table(&self, ctx: &Key, start: usize, bits: usize, out: &mut Vec<u8>) -> Result<()> {
         ensure!((1..=BITS).contains(&bits), "invalid direct width");
         let keys = self
@@ -165,6 +177,23 @@ fn build(ctx: &Key, start: usize, keys: &[Pair], root: bool, out: &mut Vec<u8>) 
     }
     out.extend(index);
     values
+}
+
+/// After recovery, copy just the public masks for the selected rows and
+/// the opposite public lock at each leaf. The order is root, left, right.
+pub(crate) fn record(table: &[u8], bits: usize, value: usize, out: &mut Vec<u8>) {
+    if bits == 1 {
+        let at = 32 * (1 - value);
+        out.extend_from_slice(&table[at..at + 32]);
+        return;
+    }
+    let lo = bits / 2;
+    let hi = bits - lo;
+    let (left, rest) = table.split_at(subtree(lo));
+    let (right, rows) = rest.split_at(subtree(hi));
+    out.extend_from_slice(&rows[32 * value..32 * (value + 1)]);
+    record(left, lo, value >> hi, out);
+    record(right, hi, value % (1 << hi), out);
 }
 
 struct Node<'a> {

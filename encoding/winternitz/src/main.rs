@@ -83,6 +83,9 @@ enum Command {
         /// Write every authenticated label in proof order (32 bytes per proof bit).
         #[arg(long)]
         labels_to: Option<PathBuf>,
+        /// Save a public sealed-direct P2WSH receipt in a new directory.
+        #[arg(long, value_name = "DIR")]
+        receipt_to: Option<PathBuf>,
         /// Evaluate every converter, even when no label output file is requested.
         #[arg(long)]
         all_slots: bool,
@@ -334,12 +337,17 @@ fn main() -> Result<()> {
             pack_blocks: pack,
             recover_to,
             labels_to,
+            receipt_to,
             all_slots,
         } => {
             let data = fs::read(&proof)?;
             let (method, staged) =
                 publication(&method, data.len(), direct_miner, pack, taproot_release)?;
             let sealed = staged.is_some();
+            ensure!(
+                sealed || receipt_to.is_none(),
+                "--receipt-to requires an active sealed-direct plan"
+            );
             let r = if let Some(b) = staged {
                 let result = sealed::replay(
                     &bin_dir,
@@ -348,6 +356,7 @@ fn main() -> Result<()> {
                     recover_to.as_deref(),
                     labels_to.as_deref(),
                     all_slots,
+                    receipt_to.as_deref(),
                 )?;
                 let (tx, wu, vb) = b.totals();
                 ensure!(

@@ -5,7 +5,7 @@ use crate::{
     Key, Pair, random_key,
     sealed::{
         Root,
-        lookup::{BITS, GROUP, Master, count, positions, public_bytes, recover, table_len},
+        lookup::{BITS, GROUP, Master, count, positions, public_bytes, record, recover, table_len},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -20,6 +20,7 @@ const SYMBOLS: usize = 32 * 3;
 pub(super) struct Book {
     bits: usize,
     ctx: Key,
+    locks: Root,
     hashes: Vec<Root>,
     dir: TempDir,
 }
@@ -41,6 +42,7 @@ pub(super) fn setup(bits: usize) -> Result<Setup> {
     let book = Book {
         bits,
         ctx,
+        locks: master.lock_digest(&ctx),
         hashes,
         dir,
     };
@@ -58,11 +60,12 @@ pub(super) fn setup(bits: usize) -> Result<Setup> {
 impl Book {
     fn root(&self) -> Root {
         let mut h = Sha512::new();
-        h.update(b"pq-research/sealed-direct/v3/manifest");
+        h.update(b"pq-research/sealed-direct/v3/manifest-locks");
         h.update(self.ctx);
         h.update((self.bits as u64).to_be_bytes());
         h.update([GROUP as u8, BITS as u8]);
         h.update((SYMBOLS as u64).to_be_bytes());
+        h.update(self.locks);
         h.update(self.hashes.as_flattened());
         h.finalize().into()
     }
@@ -81,6 +84,7 @@ impl Book {
         &self,
         plain: &[u8],
         labels_out: Option<&Path>,
+        receipt: Option<&Path>,
     ) -> Result<(Vec<u8>, usize, usize, Key)> {
         let (tokens, rest) = plain.as_chunks::<32>();
         ensure!(
@@ -96,6 +100,7 @@ impl Book {
             let block = self.read(index)?;
             let mut tape = block.as_slice();
             let mut data = vec![0; BLOCK.min(self.bits - index * BLOCK) / 8];
+            let mut path = vec![];
             let mut active = Vec::with_capacity(data.len() * 8);
             ensure!(
                 chunk.len() == count(data.len() * 8),
@@ -108,6 +113,9 @@ impl Book {
                     .context("truncated direct dictionary")?;
                 tape = next;
                 let (v, labels) = recover(&self.ctx, start, n, table, token)?;
+                if receipt.is_some() {
+                    record(table, n, v, &mut path);
+                }
                 for j in 0..n {
                     let bit = offset + j;
                     data[bit / 8] |= ((v >> (n - j - 1)) as u8 & 1) << (7 - bit % 8);
@@ -118,11 +126,13 @@ impl Book {
                 tape.is_empty() && active.len() == data.len() * 8,
                 "incomplete direct translation"
             );
-            Ok((data, active))
+            Ok((data, active, path))
         })?;
         let mut proof = Vec::with_capacity(self.bits / 8);
         let mut labels = Vec::with_capacity(self.bits);
-        for (block, active) in blocks {
+        let mut paths = vec![];
+        for (block, active, path) in blocks {
+            paths.extend(path);
             proof.extend(block);
             labels.extend(active);
         }
@@ -132,6 +142,24 @@ impl Book {
         );
         if let Some(path) = labels_out {
             fs::write(path, labels.as_flattened())?;
+        }
+        if let Some(dir) = receipt {
+            ensure!(
+                paths.len() == 32 * (2 * self.bits - tokens.len()),
+                "incomplete receipt"
+            );
+            let manifest = serde_json::json!({
+                "format": "sealed-direct-receipt-v1",
+                "context": hex::encode(self.ctx),
+                "tables": self.hashes.iter().map(hex::encode).collect::<Vec<_>>(),
+                "labels_sha256": hex::encode(crate::hash(&[labels.as_flattened()])),
+            });
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_vec_pretty(&manifest)?,
+            )?;
+            fs::write(dir.join("proof.bin"), &proof)?;
+            fs::write(dir.join("paths.bin"), paths)?;
         }
         let bit = (proof[0] >> 7) as usize;
         Ok((proof, labels.len(), bit, labels[0]))
@@ -153,19 +181,22 @@ mod tests {
             panic!("direct decoder")
         };
         let token = signer.sign(&data)?;
-        let (proof, n, bit, label) = book.translate(&token, None)?;
+        let (proof, n, bit, label) = book.translate(&token, None, None)?;
         assert_eq!(proof, data);
         assert_eq!((n, bit), (104, 1));
         assert_eq!(crate::hash(&[&label]), s.locks[bit]);
-        assert!(book.translate(&token[1..], None).is_err());
-        assert!(book.translate(&token[..token.len() - 32], None).is_err());
+        assert!(book.translate(&token[1..], None, None).is_err());
+        assert!(
+            book.translate(&token[..token.len() - 32], None, None)
+                .is_err()
+        );
         let mut wrong = token.clone();
         wrong[0] ^= 1;
-        assert!(book.translate(&wrong, None).is_err());
+        assert!(book.translate(&wrong, None, None).is_err());
         let mut tape = book.read(0)?;
         tape[0] ^= 1;
         fs::write(book.dir.path().join("0"), tape)?;
-        assert!(book.translate(&token, None).is_err());
+        assert!(book.translate(&token, None, None).is_err());
         Ok(())
     }
 }

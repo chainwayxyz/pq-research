@@ -142,6 +142,7 @@ fn sealed_confirmed_labels_with_short_tail() -> Result<()> {
         Some(&recovered),
         Some(&labels),
         true,
+        None,
     )?;
     let (txs, wu, vb) = b.totals();
     assert_eq!(
@@ -169,6 +170,7 @@ fn sealed_direct_confirmed_labels_across_table_blocks() -> Result<()> {
     let proof: Vec<_> = (0..268).map(|i| (0xa7 + i * 69) as u8).collect();
     let b = winternitz::sealed::Budget::direct(proof.len())?.unwrap();
     let tmp = tempfile::tempdir()?;
+    let receipt = tmp.path().join("receipt");
     let recovered = tmp.path().join("recovered");
     let labels = tmp.path().join("labels");
     let result = winternitz::replay::sealed::replay(
@@ -178,6 +180,7 @@ fn sealed_direct_confirmed_labels_across_table_blocks() -> Result<()> {
         Some(&recovered),
         Some(&labels),
         true,
+        Some(&receipt),
     )?;
     let (txs, wu, vb) = b.totals();
     assert_eq!(
@@ -186,8 +189,43 @@ fn sealed_direct_confirmed_labels_across_table_blocks() -> Result<()> {
     );
     assert!(result.weight <= wu && result.vbytes <= vb && vb < 25 * proof.len());
     assert_eq!(fs::read(recovered)?, proof);
+    assert_eq!(fs::read(receipt.join("proof.bin"))?, proof);
+    assert_eq!(
+        fs::metadata(receipt.join("paths.bin"))?.len(),
+        (2 * 2144 - 161) * 32
+    );
+    assert!(receipt.join("manifest.json").is_file());
+    for i in 0..result.blocks + 2 {
+        assert!(receipt.join(format!("{i:04}.block")).is_file());
+    }
     // Direct labels are independent full-width keys. The receiver checks
     // their SHA-256 locks instead of encoding the proof in a label bit.
-    assert_eq!(fs::metadata(labels)?.len() as usize, proof.len() * 8 * 32);
+    assert_eq!(fs::metadata(&labels)?.len() as usize, proof.len() * 8 * 32);
+    let checker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../verify_receipt.py");
+    let independent = tmp.path().join("independent");
+    let verify = || {
+        std::process::Command::new("python3")
+            .arg(&checker)
+            .arg(&receipt)
+            .arg("--labels-to")
+            .arg(&independent)
+            .output()
+    };
+    let result = verify()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read(independent)?, fs::read(labels)?);
+    for name in ["proof.bin", "paths.bin", "0002.block"] {
+        let path = receipt.join(name);
+        let mut bytes = fs::read(&path)?;
+        bytes[0] ^= 1;
+        fs::write(&path, &bytes)?;
+        assert!(!verify()?.status.success(), "accepted a changed {name}");
+        bytes[0] ^= 1;
+        fs::write(path, bytes)?;
+    }
     Ok(())
 }

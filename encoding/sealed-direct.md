@@ -8,7 +8,7 @@
 | 3,216 | 1,930 | 3 | 19,417 | 6.03762 | 714,080,000 B |
 | 65,104 | 39,063 | 6 | 318,641 | 4.89434 | 14,459,257,344 B |
 | 80,000 | 48,000 | 6 | **390,550** | **4.881875** | **17,768,448,000 B** |
-| 81,920 | 49,152 | 7 | 399,819 | 4.88060 | 18,194,890,752 B |
+| 81,920 | 49,152 | 6 | 399,819 | 4.88060 | 18,194,890,752 B |
 
 The 80,000-byte budget includes the entire proof-dependent commitment (964 WU), four carrier spends (1,546,553 WU) and the release (up to 14,677 WU). Round each transaction separately. As in the other measurements, initial funding, settlement and production authorization are separate. Short inputs can exceed 25 vB/B. Use `size` for the exact requested length. The planner explicitly reports any fallback to `compact-strict`.
 
@@ -22,9 +22,9 @@ Every 40-bit group has three contiguous symbols of widths 14, 13 and 13. The 80,
 4. To sign a proof once, emit the root opening for each symbol, in order. The encrypted packet contains no original bytes, indices, masks or labels. Consume the master keys and follow the same confirm-before-release sequence as `sealed`.
 5. Verify the signed digest, decrypt, and for each root find **all** rows with a matching tag. For each candidate, unmask its left opening and XOR with its parent to obtain the right. Recurse using the two substrings of the candidate value. At every leaf derive the label and check its SHA-256 lock for the claimed bit. Require exactly one fully authenticated value. Tags accelerate the search and collisions are allowed. Assemble the bits and labels in increasing position order, most significant bit first.
 
-The [dictionary](winternitz/src/sealed/lookup.rs) writes child tables before parent rows and appends the root tags. The [receiver](winternitz/src/replay/sealed/lookup.rs) authenticates contiguous blocks of 96 symbols (160 proof bytes), including the last partial block. Each block is byte aligned. The setup digest binds the domain, context, bit length, symbol and block widths and ordered SHA-512 block digests. The pre-funded release commits that digest.
+The [dictionary](winternitz/src/sealed/lookup.rs) writes child tables before parent rows and appends the root tags. The [receiver](winternitz/src/replay/sealed/lookup.rs) authenticates contiguous blocks of 96 symbols (160 proof bytes), including the last partial block. Each block is byte aligned. The setup digest binds the domain, context, bit length, symbol and block widths, a SHA-512 digest of the ordered pairs of output locks, and the ordered SHA-512 block digests. The pre-funded release commits that digest.
 
-For one copy, a subtree costs $C(1)=64$ and $C(w)=C(\lfloor w/2\rfloor)+C(\lceil w/2\rceil)+32\cdot 2^w$ bytes. Add $2^w$ tag bytes per root for $w>1$. A 13-bit symbol costs 279,232 bytes and a 14-bit symbol costs 552,064. A five-byte group therefore costs 1,110,528 bytes. With one copy this uses less space than the 17,894,078,496-byte compact converter for 80,000 proof bytes. Using 14 bits everywhere would require 25,237,054,736 bytes. Further copies can share all rows and tags, with two new 32-byte locks per bit per copy. The CLI prices those copies. The replay generates one copy. Add 32 bytes for the context and 64 bytes per block for the digest list when distributing the setup.
+For one copy, a subtree costs $C(1)=64$ and $C(w)=C(\lfloor w/2\rfloor)+C(\lceil w/2\rceil)+32\cdot 2^w$ bytes. Add $2^w$ tag bytes per root for $w>1$. A 13-bit symbol costs 279,232 bytes and a 14-bit symbol costs 552,064. A five-byte group therefore costs 1,110,528 bytes. With one copy this uses less space than the 17,894,078,496-byte compact converter for 80,000 proof bytes. Using 14 bits everywhere would require 25,237,054,736 bytes. Further copies can share all rows and tags, with two new 32-byte locks per bit per copy. The CLI prices those copies. The replay generates one copy. Add 32 bytes for the context and 64 bytes per block for the digest list when distributing the setup. The lock digest can be recomputed from the tables.
 
 The [Python reference](check_sealed.py) constructs the complete dictionary for the hexadecimal input `ac73919a75` with public test keys. The Rust test checks the SHA-256 digests of the table, the 96-byte opening packet and the 40 recovered labels against it.
 
@@ -60,9 +60,26 @@ cargo run --release --locked -- size 268 3216 65104 80000 --method sealed-direct
 out=$(mktemp -d)
 python3 -c 'import sys; sys.stdout.buffer.write((bytes(range(256))*313)[:80000])' > "$out/proof"
 cargo run --release --locked -- replay "$out/proof" --bin-dir "$CORE_BIN" \
-    --method sealed-direct --recover-to "$out/decoded" --labels-to "$out/labels"
+    --method sealed-direct --recover-to "$out/decoded" --labels-to "$out/labels" \
+    --receipt-to "$out/receipt"
 cmp "$out/proof" "$out/decoded"
 wc -c "$out/labels"
 ```
 
 All direct replays require every table, even without `--labels-to`. Allow at least 20 GB of free temporary space for the 80,000-byte example. A successful replay authenticates all 640,000 labels and writes 20,480,000 bytes when requested. The logical bit is determined by its lock. The label's last bit is random.
+
+## Check a portable receipt
+
+Use the [independent Python verifier](verify_receipt.py) with Python 3.9 or newer. No Bitcoin node, Rust dependencies or full public tables are needed to check a saved receipt. To create one, run the preceding command with the P2WSH release and a new directory for `--receipt-to`.
+
+```sh
+python3 encoding/verify_receipt.py "$out/receipt" --labels-to "$out/independent"
+cmp "$out/independent" "$out/labels"
+cmp "$out/receipt/proof.bin" "$out/proof"
+```
+
+The receipt contains consecutive raw regtest blocks from setup through settlement. The checker verifies their links, regtest work, transaction and witness Merkle commitments, funding outpoints, carrier scripts and Taproot tweaks, the eight release scripts with the signed 512-bit digest, and the first label spend. It computes each transaction's weight from stripped and full serialization and rounds up individually. Only the blocks between setup and settlement count toward the publication cost.
+
+The decoder exports its recovered bytes as `proof.bin`, the public context, table digests and a checksum of the active labels as `manifest.json`, and a selection of public dictionary data as `paths.bin`. Visit each symbol tree in preorder. An internal node contributes the selected row, a leaf contributes the opposite lock. The checker uses each decrypted opening to reconstruct the selected leaf keys and labels, then orders the two locks using the claimed proof bit. The committed digest of all lock pairs authenticates the labels and those choices. Each record is 32 bytes. The 80,000-byte case uses $32(2\cdot640{,}000-48{,}000)=39{,}424{,}000$ bytes of paths. No extra receipt data is published on Bitcoin.
+
+Use `--expect-tip HASH` with a separately recorded final block hash to check a specific transcript. Regtest blocks are easy to replace. Without a pin the verifier checks only internal consistency. The Rust replay uses the full dictionary to discover the proof and check that there is exactly one decoding. The receipt checks the selected outputs against the funded lock digest. It cannot certify unused rows or honest setup, prove that a particular node produced the blocks or substitute for Bitcoin consensus validation. The example uses synthetic input and tests only one label spend.

@@ -194,7 +194,7 @@ fn collect(parent: &Transaction, confirmed: &[Transaction], length: usize) -> Re
 
 #[derive(Default)]
 struct Measured {
-    blocks: usize,
+    blocks: Vec<String>,
     count: usize,
     weight: usize,
     vbytes: usize,
@@ -220,7 +220,7 @@ impl Measured {
         let mut confirmed = vec![];
         while !pending.is_empty() {
             let h = node.mine(mining, 1)?;
-            self.blocks += 1;
+            self.blocks.push(h.clone());
             let block = node.rpc("getblock", &[&h])?;
             let before = pending.len();
             for id in block["tx"].as_array().context("missing block txs")? {
@@ -398,7 +398,20 @@ pub fn replay(
     recovered: Option<&Path>,
     labels_out: Option<&Path>,
     all: bool,
+    receipt_to: Option<&Path>,
 ) -> Result<ReplayResult> {
+    let receipt = if let Some(path) = receipt_to {
+        ensure!(
+            matches!(budget.inner, Inner::Direct(_)) && budget.release_inputs() == 8,
+            "receipts require sealed-direct with a P2WSH release"
+        );
+        ensure!(!path.try_exists()?, "receipt directory already exists");
+        Some(tempfile::tempdir_in(
+            path.parent().unwrap_or(Path::new(".")),
+        )?)
+    } else {
+        None
+    };
     // Everything funded here depends only on parameters and fresh setup
     // randomness. The signer consumes the proof after funding confirms.
     let Setup {
@@ -512,7 +525,9 @@ pub fn replay(
         Receiver::Chains(public, dir) => {
             translate(&public, dir.path(), &plain, data.len(), labels_out)?
         }
-        Receiver::Direct(book) => book.translate(&plain, labels_out)?,
+        Receiver::Direct(book) => {
+            book.translate(&plain, labels_out, receipt.as_ref().map(TempDir::path))?
+        }
     };
     ensure!(proof == data, "recovered proof differs");
     let witness = [label.to_vec()];
@@ -527,12 +542,31 @@ pub fn replay(
     if let Some(path) = recovered {
         fs::write(path, proof)?;
     }
+    if let (Some(temp), Some(out)) = (receipt, receipt_to) {
+        // Include the funding and settlement blocks to verify the outpoints
+        // and the active label spend. Only the intervening stages are billed.
+        let funding = node.rpc("gettransaction", &[&coins[&fee.address].txid.to_string()])?;
+        let first = string(&funding["blockhash"])?;
+        let ids = std::iter::once(first)
+            .chain(measured.blocks.iter().map(String::as_str))
+            .chain([h.as_str()]);
+        for (i, block) in ids.enumerate() {
+            let raw = node.rpc("getblock", &[block, "0"])?;
+            fs::write(
+                temp.path().join(format!("{i:04}.block")),
+                hex::decode(string(&raw)?)?,
+            )?;
+        }
+        ensure!(!out.try_exists()?, "receipt directory already exists");
+        fs::rename(temp.path(), out)?;
+        let _ = temp.keep();
+    }
     Ok(ReplayResult {
         bytes: data.len(),
         txs: measured.count,
         weight: measured.weight,
         vbytes: measured.vbytes,
-        blocks: measured.blocks,
+        blocks: measured.blocks.len(),
         labels,
     })
 }
