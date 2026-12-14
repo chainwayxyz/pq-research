@@ -14,11 +14,16 @@ use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use sha2::{Digest, Sha512};
 
-const DOMAIN: &[u8] = b"pq-research/sealed/v3";
+const DOMAIN: &[u8] = b"pq-research/sealed/v4";
 const HEADER: usize = 64;
-// Seven data pushes, OP_0 OP_IF ... OP_ENDIF OP_TRUE. The script must
-// fit the 3,600-byte standard P2WSH limit, including push encodings.
-pub const PAGE: usize = 3575;
+// One standard single-input script-path spend. The maximum includes
+// the control block, CompactSize fields, data pushes and transaction base.
+pub const PAGE: usize = 397_285;
+
+pub(crate) fn carrier_weight(bytes: usize) -> usize {
+    let script = program_len(bytes);
+    tx_weight(&[164 + 1 + compact_len(script) + script + 1 + 33])
+}
 
 pub(crate) fn program_len(bytes: usize) -> usize {
     let full = bytes / 520;
@@ -53,7 +58,7 @@ pub struct Budget {
     pub original_nodes: u128,
     pub packet: usize,
     pub parent_wu: usize,
-    pub carriers: Vec<(usize, usize)>, // page count and weight per transaction
+    pub carriers: Vec<usize>, // weight of each single-page transaction
     pub release_wu: usize,
     pub(crate) release: Profile,
 }
@@ -95,18 +100,14 @@ impl Budget {
         if parent_wu > STANDARD {
             return Ok(None);
         }
-        let mut carriers = vec![];
-        let mut weights = vec![];
-        for start in (0..packet).step_by(PAGE) {
-            let script = program_len(PAGE.min(packet - start));
-            let input = 164 + 1 + compact_len(script) + script;
-            if tx_weight(&weights) + input > STANDARD {
-                carriers.push((weights.len(), tx_weight(&weights)));
-                weights.clear();
-            }
-            weights.push(input);
-        }
-        carriers.push((weights.len(), tx_weight(&weights)));
+        let carriers: Vec<_> = (0..packet)
+            .step_by(PAGE)
+            .map(|start| carrier_weight(PAGE.min(packet - start)))
+            .collect();
+        ensure!(
+            carriers.iter().all(|&w| w <= STANDARD),
+            "oversized data leaf"
+        );
         // Add a 64-byte setup commitment, a width-checked hashlock and
         // its one additional witness item to the existing guarded leaf.
         let k = release.witness_items() + 2;
@@ -128,7 +129,7 @@ impl Budget {
     pub fn totals(&self) -> (usize, usize, usize) {
         let weights = [self.parent_wu, self.release_wu]
             .into_iter()
-            .chain(self.carriers.iter().map(|&(_, w)| w));
+            .chain(self.carriers.iter().copied());
         weights.fold((0, 0, 0), |(n, wu, vb), w| {
             (n + 1, wu + w, vb + w.div_ceil(4))
         })
@@ -506,21 +507,18 @@ mod tests {
             assert_eq!(txs, b.carriers.len() + 2);
             assert!(b.nodes <= b.original_nodes);
             assert_eq!(b.nodes, population(&b.inner)? + nodes(&b.release) + 2);
-            assert_eq!(
-                b.carriers.iter().map(|c| c.0).sum::<usize>(),
-                b.packet.div_ceil(PAGE)
-            );
+            assert_eq!(b.carriers.len(), b.packet.div_ceil(PAGE));
             let weights = b
                 .carriers
                 .iter()
-                .map(|c| c.1)
+                .copied()
                 .chain([b.parent_wu, b.release_wu])
                 .collect::<Vec<_>>();
             assert!(weights.iter().all(|&w| w <= STANDARD));
             assert_eq!(wu, weights.iter().sum::<usize>());
             assert_eq!(vb, weights.iter().map(|w| w.div_ceil(4)).sum::<usize>());
             if n == 80000 {
-                assert_eq!((txs, wu, vb), (10, 3_255_087, 813_776));
+                assert_eq!((txs, wu, vb), (10, 2_974_361, 743_591));
             }
         }
         Ok(())

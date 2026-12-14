@@ -16,8 +16,6 @@ use bitcoin::{
 };
 use sha2::{Digest, Sha512};
 
-const PAGE_VALUE: u64 = 2000;
-
 fn program(data: &[u8]) -> Result<ScriptBuf> {
     ensure!(
         !data.is_empty() && data.len() <= PAGE,
@@ -29,7 +27,6 @@ fn program(data: &[u8]) -> Result<ScriptBuf> {
         b = b.push_slice(push);
     }
     let script = b.push_opcode(OP_ENDIF).push_int(1).into_script();
-    ensure!(script.len() <= 3600, "oversized P2WSH script");
     Ok(script)
 }
 
@@ -58,45 +55,64 @@ fn sponsor(secret: &Key) -> PathSpend {
     }
 }
 
-fn commitment(tx: &mut Transaction, ciphertext: &[u8]) -> Result<Vec<ScriptBuf>> {
-    let pages = ciphertext
-        .chunks(PAGE)
-        .map(program)
-        .collect::<Result<Vec<_>>>()?;
-    tx.output = pages
-        .iter()
-        .map(|p| TxOut {
-            value: Amount::from_sat(PAGE_VALUE),
-            script_pubkey: p.to_p2wsh(),
-        })
-        .collect();
-    Ok(pages)
+// One leaf with the BIP341 example NUMS internal key. Carriers pay for
+// availability only. Even a key-path spend cannot authorize a release.
+// Require the actual canonical script and control block before signing.
+fn page_output(script: &ScriptBuf) -> Result<(ScriptBuf, Vec<u8>)> {
+    let internal = XOnlyPublicKey::from_str(
+        "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0",
+    )?;
+    let tree = TaprootBuilder::new()
+        .add_leaf(0, script.clone())?
+        .finalize(&Secp256k1::verification_only(), internal)
+        .map_err(|_| anyhow!("incomplete carrier tree"))?;
+    let control = tree
+        .control_block(&(script.clone(), LeafVersion::TapScript))
+        .context("missing data leaf")?
+        .serialize();
+    Ok((ScriptBuf::new_p2tr_tweaked(tree.output_key()), control))
 }
 
-fn reveals(parent: Txid, pages: &[ScriptBuf], budget: &Budget) -> Result<Vec<Transaction>> {
+fn page_value(wu: usize) -> u64 {
+    // Return the dust-limit output and pay two satoshis per virtual byte.
+    330 + 2 * wu.div_ceil(4) as u64
+}
+
+fn commitment(tx: &mut Transaction, ciphertext: &[u8]) -> Result<Vec<TxWitness>> {
+    let mut witnesses = vec![];
+    tx.output.clear();
+    for chunk in ciphertext.chunks(PAGE) {
+        let script = program(chunk)?;
+        let (script_pubkey, control) = page_output(&script)?;
+        tx.output.push(TxOut {
+            value: Amount::from_sat(page_value(crate::sealed::carrier_weight(chunk.len()))),
+            script_pubkey,
+        });
+        witnesses.push(TxWitness::from_slice(&[script.as_bytes(), &control]));
+    }
+    Ok(witnesses)
+}
+
+fn reveals(parent: Txid, pages: Vec<TxWitness>, budget: &Budget) -> Result<Vec<Transaction>> {
+    ensure!(
+        budget.carriers.len() == pages.len(),
+        "incomplete carrier plan"
+    );
     let mut txs = vec![];
-    let mut start = 0;
-    for &(n, weight) in &budget.carriers {
+    for (index, witness) in pages.into_iter().enumerate() {
         let mut tx = spend(&[], &HashMap::new());
-        let chunk = pages
-            .get(start..start + n)
-            .context("missing carrier pages")?;
-        for (index, p) in chunk.iter().enumerate() {
-            tx.input.push(TxIn {
-                previous_output: OutPoint::new(parent, (start + index) as u32),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence(0xffff_fffd),
-                witness: TxWitness::from_slice(&[p.as_bytes()]),
-            });
-        }
+        tx.input.push(TxIn {
+            previous_output: OutPoint::new(parent, index as u32),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence(0xffff_fffd),
+            witness,
+        });
         ensure!(
-            tx.weight().to_wu() as usize == weight,
+            tx.weight().to_wu() as usize == budget.carriers[index],
             "carrier price mismatch"
         );
         txs.push(tx);
-        start += n;
     }
-    ensure!(start == pages.len(), "incomplete carrier plan");
     Ok(txs)
 }
 
@@ -116,13 +132,14 @@ fn collect(parent: &Transaction, confirmed: &[Transaction], length: usize) -> Re
                 i.previous_output.txid == id
                     && at < parts.len()
                     && parts[at].is_none()
-                    && i.witness.len() == 1,
+                    && i.witness.len() == 2,
                 "incorrect data outpoint"
             );
-            let script = i.witness.last().context("empty page")?;
+            let script = &i.witness[0];
+            let (output, control) = page_output(&ScriptBuf::from_bytes(script.to_vec()))?;
             ensure!(
-                bitcoin::Script::from_bytes(script).to_p2wsh() == parent.output[at].script_pubkey,
-                "wrong witness program"
+                output == parent.output[at].script_pubkey && i.witness[1] == control,
+                "wrong data leaf"
             );
             let data = read_page(script)?;
             ensure!(
@@ -315,7 +332,8 @@ pub fn replay(
     let mining = node.rpc("getnewaddress", &[])?;
     let mining = string(&mining)?;
     node.mine(mining, 101)?;
-    let value = PAGE_VALUE * budget.packet.div_ceil(PAGE) as u64 + (budget.parent_wu / 2) as u64;
+    let value = budget.carriers.iter().map(|&w| page_value(w)).sum::<u64>()
+        + 2 * budget.parent_wu.div_ceil(4) as u64;
     let coins = fund_values(
         &node,
         mining,
@@ -347,12 +365,12 @@ pub fn replay(
         "wrong data commitment"
     );
     let parent_id = parent.compute_txid();
-    let carriers = reveals(parent_id, &pages, budget)?;
-    // A changed page cannot satisfy its confirmed P2WSH output.
+    let carriers = reveals(parent_id, pages, budget)?;
+    // A changed page cannot satisfy the confirmed script commitment.
     let mut bad = carriers[0].clone();
-    let mut page = pages[0].to_bytes();
-    page[5] ^= 1;
-    bad.input[0].witness = TxWitness::from_slice(&[page]);
+    let mut page = bad.input[0].witness.to_vec();
+    page[0][5] ^= 1;
+    bad.input[0].witness = TxWitness::from_slice(&page);
     reject(&node, serialize_hex(&bad))?;
     let confirmed = measured.mine(&node, mining, &carriers)?;
     let packet = collect(&parent, &confirmed, budget.packet)?;
@@ -429,8 +447,9 @@ mod tests {
             invalid[0] = 0x51;
             assert!(read_page(&invalid).is_err());
         }
-        assert_eq!(program(&[0; PAGE])?.len(), 3600);
-        assert!(program(&[1; PAGE + 1]).is_err());
+        assert_eq!(crate::sealed::carrier_weight(PAGE), STANDARD);
+        assert_eq!(crate::sealed::carrier_weight(PAGE + 1), STANDARD + 1);
+        assert!(program(&vec![1; PAGE + 1]).is_err());
         assert!(program(&[]).is_err());
         Ok(())
     }
@@ -444,7 +463,7 @@ mod tests {
         // the same witness-marker and txid conventions as a funded one.
         tx.input.push(TxIn::default());
         let pages = commitment(&mut tx, &ciphertext)?;
-        let mut mined = reveals(tx.compute_txid(), &pages, &budget)?;
+        let mut mined = reveals(tx.compute_txid(), pages, &budget)?;
         mined.reverse();
         let read = |txs: &[Transaction]| collect(&tx, txs, budget.packet);
         assert_eq!(read(&mined)?, ciphertext);
@@ -452,9 +471,15 @@ mod tests {
         mined.push(mined[0].clone());
         assert!(read(&mined).is_err());
         mined.pop();
-        let mut data = mined[0].input[0].witness.last().unwrap().to_vec();
-        data[5] ^= 1;
-        mined[0].input[0].witness = TxWitness::from_slice(&[data]);
+        let mut data = mined[0].input[0].witness.to_vec();
+        data[0][5] ^= 1;
+        mined[0].input[0].witness = TxWitness::from_slice(&data);
+        assert!(read(&mined).is_err());
+        data[0][5] ^= 1;
+        data[1][0] ^= 1;
+        mined[0].input[0].witness = TxWitness::from_slice(&data);
+        assert!(read(&mined).is_err());
+        mined[0].input[0].witness = TxWitness::from_slice(&[[0; 64]]);
         assert!(read(&mined).is_err());
         Ok(())
     }

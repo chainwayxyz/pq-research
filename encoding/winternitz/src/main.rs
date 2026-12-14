@@ -130,7 +130,7 @@ fn print_sealed(n: usize, b: &Budget, details: bool, copies: u128) -> Result<()>
         println!(
             "{} WU commitment, {} WU carriers, {} WU release ceiling",
             b.parent_wu,
-            b.carriers.iter().map(|c| c.1).sum::<usize>(),
+            b.carriers.iter().sum::<usize>(),
             b.release_wu
         );
     }
