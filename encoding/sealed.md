@@ -2,17 +2,17 @@
 
 `--method sealed` changes **when the proof becomes available and who checks the inner paths**. A fixed, pre-funded one-time key signs a key and a digest after the encrypted opening data confirms. Bitcoin checks the release's Winternitz paths. The offchain evaluator authenticates the ciphertext, checks every original Winternitz path and translates it to the same ordered Lamport labels. Keep using `compact-strict` if the protocol requires all proof paths checked by Script in the Assert spend.
 
-The staged method budgets **837,743 vB, or 10.47179 vB/B**, for 80,000 proof bytes. This includes all ten post-setup transactions. The denominator is always the uncompressed proof length, independent of the contents.
+The staged method budgets **815,734 vB, or 10.19668 vB/B**, for 80,000 proof bytes. This includes all ten post-setup transactions. The denominator is always the uncompressed proof length, independent of the contents.
 
 ## Order of operations
 
 1. **Before the proof is known**, agree on the length, ordered compact-strict slots, independent 32-byte chain starts, public endpoints and converter material. Keep the starts private. Commit the public setup to the guarded release script with a 64-byte push and `OP_DROP`. Fund the one-time release and a fee coin. All participants must verify the setup and funded script. Each release and each inner roster can sign once.
-2. **After choosing a proof**, use the [compact codec](compact.md) and its shorter final slot. Serialize the proof and then every non-omitted 32-byte opening in physical chain order. Encrypt by XOR with a domain-separated SHAKE256 stream under a fresh random 32-byte key bound to the setup. The key stays secret until release.
+2. **After choosing a proof**, use the [compact codec](compact.md) and its shorter final slot. Serialize just the non-omitted 32-byte openings in physical chain order. No proof bytes, selectors, positions or distances accompany them. Encrypt by XOR with a domain-separated SHAKE256 stream under a fresh random 32-byte key bound to the setup. The key stays secret until release.
 3. **Publish the ciphertext**. A parent spends the fee coin into one standard P2WSH output per page. Each witness script contains up to 3,575 ciphertext bytes split into pushes of at most 520 bytes inside `OP_0 OP_IF … OP_ENDIF OP_TRUE`. Each spend reveals its page. Check the confirmed scripts against the parent, index pages by outpoint, require every page exactly once and compare all ciphertext bytes to the signer's pending packet.
 4. **Release only after confirmation**. A fresh guarded Winternitz signature over a 128-byte string reveals the key, the 32-byte parent txid in consensus byte order and a 64-byte SHA-512 digest binding the complete ciphertext. A decoder checks the funded outpoint, script, chain endpoints, rank width and digest before decryption. The packet has no authority without the release.
-5. **Recover** each rank from the decrypted proof, re-encode it, hash each raw opening to its expected endpoint and check the inverse rank. Authenticate the committed converter and recover one 32-byte label per original proof bit, most significant bit first. Reject trailing bytes, malformed openings, incomplete coverage or a failed converter. The original proof file is used for the signer's input and the final replay comparison only.
+5. **Recover** each digit by hashing the opening until it hits an endpoint in the agreed slot. The endpoint determines its physical index and the number of steps determines its digit. Require distinct endpoints and strictly increasing indices. Treat unhit endpoints as omissions. Enforce the verification work budget even on malformed input, check the exact work sum, decode the rank, check its width and re-encode to verify the placement. Authenticate the committed converter and recover one 32-byte label per original proof bit, most significant bit first. Reject trailing bytes, malformed openings, incomplete coverage or a failed converter. The original proof file is used for the signer's input and the final replay comparison only.
 
-The [encoding and budget code](winternitz/src/sealed.rs) defines the exact transcript. With domain `pq-research/sealed/v1`, all integer fields are big-endian u64. The setup hash covers the domain, `/manifest`, the proof byte count, then each offset, bit count, length-prefixed bincode profile, fixed-size ordered endpoints and a presence byte with the optional SHA-512 digest of the serialized converter. The stream uses the domain, `/pad`, setup hash and key. The release digest covers the domain, `/release`, setup hash, key, parent txid, ciphertext length and ciphertext. Pin the codec and serialization versions when agreeing on the setup.
+The [encoding and budget code](winternitz/src/sealed.rs) defines the exact transcript. With domain `pq-research/sealed/v2`, all integer fields are big-endian u64. The setup hash covers the domain, `/manifest`, the proof byte count, then each offset, bit count, length-prefixed bincode profile, fixed-size ordered endpoints and a presence byte with the optional SHA-512 digest of the serialized converter. The stream uses the domain, `/pad`, setup hash and key. The release digest covers the domain, `/release`, setup hash, key, parent txid, ciphertext length and ciphertext. Pin the codec and serialization versions when agreeing on the setup.
 
 ## What the security comparison covers
 
@@ -25,12 +25,12 @@ The [encoding and budget code](winternitz/src/sealed.rs) defines the exact trans
 
 | Standard transaction stage | Count for 80,000 B | Upper weight |
 |---|---:|---:|
-| P2WSH commitment including all page outputs | 1 | 145,796 WU |
-| Ciphertext publication including all page inputs | 8 | 3,187,733 WU |
+| P2WSH commitment including all page outputs | 1 | 142,012 WU |
+| Ciphertext publication including all page inputs | 8 | 3,103,479 WU |
 | Guarded one-time release | 1 | 17,425 WU |
-| **Total** | **10** | **3,350,954 WU** |
+| **Total** | **10** | **3,262,916 WU** |
 
-Each transaction is rounded up separately to vbytes. The exact release selectors depend on fresh randomness. The experiment excludes pre-proof funding and subsequent settlement, like the single-stage comparison. The commitment transaction depends on the proof and is charged in full. The regtest run mines a new block for each stage, with more blocks if needed. It uses the standard 400,000 WU transaction limit.
+Each transaction is rounded up separately to vbytes. The encrypted packet is 2,942,752 bytes for the 80,000-byte example. Bitcoin Core 32.1 confirmed a counter in 3,262,861 WU and 815,720 vB (10.19650 vB/B) and the diagnostic evaluator recovered all proof bytes. The exact release selectors depend on fresh randomness. The experiment excludes pre-proof funding and subsequent settlement, like the single-stage comparison. The commitment transaction depends on the proof and is charged in full. The regtest run mines a new block for each stage, with more blocks if needed. It uses the standard 400,000 WU transaction limit.
 
 ```sh
 cargo run --release --locked -- size 80000 --method sealed --details

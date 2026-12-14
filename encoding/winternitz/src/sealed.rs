@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use sha2::{Digest, Sha512};
 
-const DOMAIN: &[u8] = b"pq-research/sealed/v1";
+const DOMAIN: &[u8] = b"pq-research/sealed/v2";
 const HEADER: usize = 128;
 // Seven data pushes, OP_0 OP_IF ... OP_ENDIF OP_TRUE. The script must
 // fit the 3,600-byte standard P2WSH limit, including push encodings.
@@ -78,7 +78,7 @@ impl Budget {
         if nodes > original_nodes {
             return Ok(None);
         }
-        let mut packet = bytes;
+        let mut packet = 0usize;
         for i in inner.iter().flatten() {
             let p = Profile::new(i.method)?;
             let add = 32 * openings(&p) * i.slots.len();
@@ -189,7 +189,7 @@ pub(crate) fn release_script(root: &Root, profile: &Profile, ends: &[Key]) -> Re
 }
 
 // Every non-omitted coordinate is a full-width raw Winternitz node.
-// Store the rank and the nodes in physical chain order, without selectors.
+// Store only the nodes in physical chain order, without selectors.
 fn write_slot(signer: Signer, slot: Slot, proof: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let p = &signer.profile;
     let (mask, digits) = p.encode(slot.read(proof)?)?;
@@ -202,33 +202,54 @@ fn write_slot(signer: Signer, slot: Slot, proof: &[u8], out: &mut Vec<u8>) -> Re
     Ok(())
 }
 
-pub(crate) fn read_slot(public: &PublicSlot, proof: &[u8], packet: &mut &[u8]) -> Result<Opening> {
+/// Recover both the chain index and the distance from the first endpoint
+/// hit. Valid independent paths have unique hits except on a hash collision.
+/// Unopened positions remain at their endpoint. The work counter also bounds
+/// the cost of checking malformed packets.
+pub(crate) fn read_slot(public: &PublicSlot, packet: &mut &[u8]) -> Result<Opening> {
     let p = &public.profile;
-    let rank = public.slot.read(proof)?;
-    let (mask, digits) = p.encode(rank.clone())?;
+    let index: std::collections::HashMap<_, _> = public.ends.iter().copied().zip(0..).collect();
     ensure!(
-        mask == 0 && public.ends.len() == p.n,
-        "wrong slot parameters"
+        public.ends.len() == p.n && index.len() == p.n,
+        "invalid sealed roster"
     );
-    let mut suffix = Vec::with_capacity(p.n);
-    for (i, &d) in digits.iter().enumerate() {
-        let end = public.ends[i];
-        if d == p.last() {
-            suffix.push(vec![end]);
-            continue;
-        }
+    let mut digits = vec![p.last(); p.n];
+    let mut suffix: Vec<_> = public.ends.iter().map(|&end| vec![end]).collect();
+    let mut left = p.verification_hashes();
+    let mut next = 0usize;
+    for _ in 0..openings(p) {
         let (raw, remaining) = packet
             .split_first_chunk::<32>()
             .context("missing opening")?;
         *packet = remaining;
-        let mut row = vec![if p.prefix() != 0 { hash(&[raw]) } else { *raw }];
-        for _ in d..p.last() {
-            row.push(hash(&[row.last().unwrap()]));
+        let mut node = *raw;
+        if p.prefix() != 0 {
+            left = left.checked_sub(1).context("hash budget exhausted")?;
+            node = hash(&[&node]);
         }
-        ensure!(row.last() == Some(&end), "incorrect sealed endpoint");
-        suffix.push(row);
+        let mut row = vec![node];
+        let mut found = None;
+        for distance in 1..=p.last().min(left) {
+            node = hash(&[&node]);
+            row.push(node);
+            if let Some(&i) = index.get(&node) {
+                found = Some((i, distance));
+                break;
+            }
+        }
+        let (i, distance) = found.context("unknown sealed opening")?;
+        ensure!(i >= next, "duplicate or unordered sealed opening");
+        next = i + 1;
+        left -= distance;
+        digits[i] -= distance;
+        suffix[i] = row;
     }
-    ensure!(p.decode(0, &digits)? == rank, "noncanonical rank");
+    ensure!(left == 0, "incorrect sealed work sum");
+    let rank = p.decode(0, &digits)?;
+    ensure!(
+        rank.bits() <= public.slot.bits as u64 && p.encode(rank.clone())?.1 == digits,
+        "noncanonical sealed rank"
+    );
     Ok(Opening {
         rank,
         digits,
@@ -268,7 +289,7 @@ pub(crate) struct Pending {
 
 impl Pending {
     pub fn seal(root: &Root, proof: &[u8], signers: Vec<(Signer, Slot)>) -> Result<Self> {
-        let mut plain = proof.to_vec();
+        let mut plain = Vec::new();
         for (s, slot) in signers {
             write_slot(s, slot, proof, &mut plain)?;
         }
@@ -380,20 +401,20 @@ mod tests {
         let items = pending.release(&root, &parent, &ciphertext, receiver)?;
         let get = |r, id, ct: &[u8], w: &[Vec<u8>]| unseal(r, id, ct, &p, &ends, w);
         let mut plain = get(&root, &parent, &ciphertext, &items)?;
-        let (proof, nodes) = plain.split_at(data.len());
-        assert_eq!(proof, data);
+        let nodes = plain.as_slice();
+        assert_eq!(nodes.len(), 32 * 308);
         let mut packet = nodes;
-        let op = read_slot(&s, proof, &mut packet)?;
+        let op = read_slot(&s, &mut packet)?;
         assert_eq!(op.rank, BigUint::from_bytes_be(&data));
         assert!(packet.is_empty());
-        assert!(read_slot(&s, proof, &mut &nodes[1..]).is_err());
+        assert!(read_slot(&s, &mut &nodes[1..]).is_err());
         let mut reordered = nodes.to_vec();
         for i in 0..32 {
             reordered.swap(i, i + 32);
         }
-        assert!(read_slot(&s, proof, &mut reordered.as_slice()).is_err());
+        assert!(read_slot(&s, &mut reordered.as_slice()).is_err());
         *plain.last_mut().unwrap() ^= 1;
-        assert!(read_slot(&s, &data, &mut &plain[data.len()..]).is_err());
+        assert!(read_slot(&s, &mut plain.as_slice()).is_err());
         assert!(get(&[0; 64], &parent, &ciphertext, &items).is_err());
         assert!(get(&root, &[43; 32], &ciphertext, &items).is_err());
         assert!(get(&root, &parent, &ciphertext[..ciphertext.len() - 1], &items).is_err());
@@ -413,6 +434,44 @@ mod tests {
                 .release(&root, &parent, &wrong, Signer::new(p))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn derive_digits_for_both_normalization_rules_and_reject_substitutions() -> Result<()> {
+        for method in [Method::Strict, Method::CompactStrict, Method::Radix(101)] {
+            let profile = Profile::new(method)?;
+            for fill in [0, 0xff] {
+                let s = Signer::new(profile.clone());
+                let slot = Slot {
+                    start: 0,
+                    bits: profile.bits,
+                };
+                let data = vec![fill; slot.bits.div_ceil(8)];
+                let mut public = PublicSlot {
+                    slot,
+                    profile: profile.clone(),
+                    ends: s.ends.clone(),
+                    tape: None,
+                };
+                let mut nodes = vec![];
+                write_slot(s, slot, &data, &mut nodes)?;
+                let op = read_slot(&public, &mut nodes.as_slice())?;
+                let rank = slot.read(&data)?;
+                assert_eq!(op.digits, profile.encode(rank.clone())?.1);
+                assert_eq!(op.rank, rank);
+                let mut duplicate = nodes.clone();
+                duplicate.copy_within(0..32, 32);
+                assert!(read_slot(&public, &mut duplicate.as_slice()).is_err());
+                if fill == 0xff {
+                    public.slot.bits -= 1;
+                    assert!(read_slot(&public, &mut nodes.as_slice()).is_err());
+                    public.slot = slot;
+                }
+                public.ends[0] = public.ends[1];
+                assert!(read_slot(&public, &mut nodes.as_slice()).is_err());
+            }
+        }
         Ok(())
     }
 
@@ -440,7 +499,7 @@ mod tests {
             assert_eq!(wu, weights.iter().sum::<usize>());
             assert_eq!(vb, weights.iter().map(|w| w.div_ceil(4)).sum::<usize>());
             if n == 80000 {
-                assert_eq!((txs, wu, vb), (10, 3_350_954, 837_743));
+                assert_eq!((txs, wu, vb), (10, 3_262_916, 815_734));
             }
         }
         Ok(())

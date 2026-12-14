@@ -246,12 +246,12 @@ fn translate(
     bytes: usize,
     labels_out: Option<&Path>,
 ) -> Result<(Vec<u8>, usize, usize, Key)> {
-    let (proof, mut packet) = plain.split_at_checked(bytes).context("truncated packet")?;
+    let mut packet = plain;
     let mut assembled = Assembler::new(bytes)?;
     let mut labels = vec![];
     let mut selected = None;
     for s in public {
-        let op = read_slot(s, proof, &mut packet)?;
+        let op = read_slot(s, &mut packet)?;
         let v = logical_value(&op.rank, s.profile.method, s.slot.bits)?;
         if let Some(expected) = s.tape {
             let file = dir.join(s.slot.start.to_string());
@@ -271,7 +271,6 @@ fn translate(
     }
     ensure!(packet.is_empty(), "trailing sealed nodes");
     let stream = assembled.finish()?;
-    ensure!(stream == proof, "inner rank mismatch");
     if let Some(path) = labels_out {
         ensure!(labels.len() == bytes * 8, "incomplete label stream");
         fs::write(path, labels.as_flattened())?;
