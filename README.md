@@ -9,7 +9,7 @@
 - [Efficient Bitcoin encoding for Garbled STARK verifiers](encoding/README.md) measures the Bitcoin block space needed to publish those proof bytes and recover their garbled-circuit input labels.
 - [Efficient garbling of garbled STARK verifiers](garbling/README.md) studies the off-chain size of a garbled verifier, the time to generate it and the time to evaluate it.
 
-For 80,000 proof bytes the opt-in [direct lookup](encoding/sealed-direct.md) budgets **4.98980 vB/B** and the [staged Winternitz method](encoding/sealed.md) budgets **9.29489 vB/B**. Both publish the encrypted openings first. Bitcoin checks a strict Winternitz release and the evaluator checks each proof opening offchain. Use the single-stage layouts below when Script must enforce every proof opening.
+For 80,000 proof bytes the opt-in [direct lookup](encoding/sealed-direct.md) budgets **5.00569 vB/B** and the [staged Winternitz method](encoding/sealed.md) budgets **9.310775 vB/B**. Both publish the encrypted openings first. Bitcoin checks a strict Winternitz release and the evaluator checks each proof opening offchain. Use the single-stage layouts below when Script must enforce every proof opening.
 
 The default [compact Winternitz encoding](encoding/compact.md) budgets **29.35075 vB per original proof byte** in a full standard Assert. For **80,000 proof bytes**, the upper budget is **2,348,428 vB in 25 transactions**. Bitcoin Core 32.1 confirmed a counter of that length in **2,317,244 vB**. The offchain converter recovers one ordered stream of **640,000 authenticated 32-byte labels**.
 

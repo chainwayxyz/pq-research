@@ -3,7 +3,7 @@
 //! message. An evaluator authenticates the entire ciphertext before decoding.
 use crate::{
     Key,
-    codec::{Opening, Profile, Signer, open},
+    codec::{Method, Opening, Profile, Signer, Witness, open},
     hash,
     plan::{Layout, Plan, STANDARD, Slot, plan, totals},
     random_key,
@@ -68,36 +68,88 @@ pub struct Budget {
     pub parent_wu: usize,
     pub carriers: Vec<usize>, // weight of each single-page transaction
     pub release_wu: usize,
-    pub(crate) release: Profile,
+    pub(crate) release: Vec<Profile>,
+}
+
+/// A P2WSH spend is limited to 201 counted opcodes. Split the 512-bit
+/// digest into eight independent 64-bit checks in the same transaction.
+/// The first script also binds the setup and checks the pad key.
+fn release_profiles(taproot: bool) -> Result<Vec<Profile>> {
+    if taproot {
+        let anchor = plan(HEADER, Layout::CompactStrict, STANDARD)?;
+        ensure!(anchor.iter().flatten().count() == 1, "incomplete release");
+        return Ok(vec![Profile::new(anchor[0][0].method)?]);
+    }
+    (0..8)
+        .map(|i| {
+            let (opened, omitted) = if i == 0 { (15, 12) } else { (16, 9) };
+            Profile::new(Method::Tail {
+                opened,
+                omitted,
+                max_steps: 15,
+                strict: true,
+            })
+        })
+        .collect()
+}
+
+fn release_price(profiles: &[Profile]) -> usize {
+    let mut inputs = vec![];
+    for (i, p) in profiles.iter().enumerate() {
+        // Weights::new includes one 65-byte Taproot control block. A
+        // P2WSH spend has the same base size and no control block.
+        let control = usize::from(profiles.len() == 1);
+        let items = p.witness_items() + 1 + control;
+        let mut weight = Weights::new(p, false).input[1] - 66 * (1 - control);
+        if i == 0 {
+            // Manifest, checked hashlock, and its witness preimage.
+            weight += 66 + 39 + 33 + compact_len(items + 1) - compact_len(items);
+        }
+        inputs.push(weight);
+    }
+    tx_weight(&inputs)
 }
 
 impl Budget {
     /// Use the original guarded planner if there is no gain, a second parent
     /// would be required, or the extra release key would increase exposure.
     pub fn candidate(bytes: usize) -> Result<Option<Self>> {
-        Self::price(bytes, false)
+        Self::price(bytes, false, false)
     }
 
     pub fn direct(bytes: usize) -> Result<Option<Self>> {
-        Self::price(bytes, true)
+        Self::price(bytes, true, false)
     }
 
-    fn price(bytes: usize, direct: bool) -> Result<Option<Self>> {
+    /// For comparison to the single-input benchmark. A Taproot key path
+    /// can bypass the Script check. Use P2WSH for the hash-only release.
+    pub fn taproot(bytes: usize, direct: bool) -> Result<Option<Self>> {
+        Self::price(bytes, direct, true)
+    }
+
+    pub fn release_inputs(&self) -> usize {
+        self.release.len()
+    }
+
+    fn price(bytes: usize, direct: bool, taproot: bool) -> Result<Option<Self>> {
         let baseline = plan(bytes, Layout::CompactStrict, STANDARD)?;
         let previous = totals(&baseline).2;
         let original = plan(bytes, Layout::Mirror, STANDARD)?;
         let original_nodes = population(&original)?;
-        let anchor = plan(HEADER, Layout::CompactStrict, STANDARD)?;
-        let release = Profile::new(anchor[0][0].method)?;
+        let release = release_profiles(taproot)?;
         ensure!(
-            anchor.iter().flatten().count() == 1
-                && release.method.guard()
-                && release.bits >= HEADER * 8
-                && release.verification_hashes() < 9790,
+            release
+                .iter()
+                .all(|p| p.method.guard() && p.bits == HEADER * 8 / release.len())
+                && release
+                    .iter()
+                    .map(Profile::verification_hashes)
+                    .sum::<usize>()
+                    < 9790,
             "invalid release parameters"
         );
-        // The pad key and its SHA-256 pin form a one-step chain.
-        let release_nodes = nodes(&release) + 2;
+        // Include the pad key and its hash as a single one-step chain.
+        let release_nodes = release.iter().map(nodes).sum::<u128>() + 2;
         let (inner, nodes, packet) = if direct {
             let bits = bytes * 8;
             let packet = bits
@@ -141,11 +193,7 @@ impl Budget {
             carriers.iter().all(|&w| w <= STANDARD),
             "oversized data leaf"
         );
-        // Add a 64-byte setup commitment, a width-checked hashlock and
-        // its one additional witness item to the existing guarded leaf.
-        let k = release.witness_items() + 2;
-        let additional = 66 + 39 + 33 + compact_len(k + 1) - compact_len(k);
-        let release_wu = tx_weight(&[Weights::new(&release, false).input[1] + additional]);
+        let release_wu = release_price(&release);
         let result = Self {
             inner,
             nodes,
@@ -219,11 +267,15 @@ pub(crate) fn release_script(
     pin: &Key,
     profile: &Profile,
     ends: &[Key],
+    first: bool,
 ) -> Result<Vec<u8>> {
     ensure!(
-        profile.method.guard() && profile.bits >= HEADER * 8,
+        profile.method.guard() && profile.bits >= 64,
         "invalid release profile"
     );
+    if !first {
+        return leaf(profile, &[ends.to_vec()]);
+    }
     let mut script = vec![64];
     script.extend(root);
     script.push(0x75); // OP_DROP
@@ -365,15 +417,26 @@ impl Pending {
     }
 
     /// Call only after fetching the complete ciphertext from confirmed spends.
-    pub fn release(self, parent: &Key, confirmed: &[u8], signer: Signer) -> Result<Vec<Vec<u8>>> {
+    pub fn release(
+        self,
+        parent: &Key,
+        confirmed: &[u8],
+        signers: Vec<Signer>,
+    ) -> Result<Vec<Witness>> {
         ensure!(
             confirmed == self.ciphertext,
             "unconfirmed or changed packet"
         );
+        ensure!(matches!(signers.len(), 1 | 8), "wrong release key count");
         let msg = message(&self.root, &self.key, parent, confirmed);
-        let (mut items, _) = signer.sign(BigUint::from_bytes_be(&msg), HEADER * 8, false)?;
-        items.push(self.key.to_vec());
-        Ok(items)
+        let width = HEADER / signers.len();
+        let mut parts = vec![];
+        for (signer, part) in signers.into_iter().zip(msg.chunks_exact(width)) {
+            let (items, _) = signer.sign(BigUint::from_bytes_be(part), width * 8, false)?;
+            parts.push(items);
+        }
+        parts[0].push(self.key.to_vec());
+        Ok(parts)
     }
 }
 
@@ -382,29 +445,34 @@ pub(crate) fn unseal(
     parent: &Key,
     confirmed: &[u8],
     pin: &Key,
-    p: &Profile,
-    ends: &[Key],
-    items: &[Vec<u8>],
+    profiles: &[Profile],
+    ends: &[Vec<Key>],
+    parts: &[Witness],
 ) -> Result<Vec<u8>> {
-    let (raw, items) = items.split_last().context("missing pad key")?;
+    let count = profiles.len();
+    ensure!(
+        matches!(count, 1 | 8) && ends.len() == count && parts.len() == count,
+        "incomplete release"
+    );
+    let (raw, first) = parts[0].split_last().context("missing pad key")?;
     let key: Key = raw.as_slice().try_into()?;
     ensure!(hash(&[&key]) == *pin, "wrong pad key");
-    let op = open(p, ends, items, false)?;
-    let bytes = op.rank.to_bytes_be();
-    ensure!(bytes.len() <= HEADER, "release outside funded width");
-    let mut msg = [0; HEADER];
-    msg[HEADER - bytes.len()..].copy_from_slice(&bytes);
-    ensure!(
-        message(root, &key, parent, confirmed) == msg,
-        "invalid release commitment"
-    );
+    let expected = message(root, &key, parent, confirmed);
+    let width = HEADER / count;
+    for (i, part) in expected.chunks_exact(width).enumerate() {
+        let witness = if i == 0 { first } else { &parts[i] };
+        let op = open(&profiles[i], &ends[i], witness, false)?;
+        ensure!(
+            op.rank == BigUint::from_bytes_be(part),
+            "invalid release commitment"
+        );
+    }
     Ok(crypt(root, &key, confirmed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::Method;
 
     fn inner() -> Result<(PublicSlot, Signer)> {
         let profile = Profile::new(Method::CompactStrict)?;
@@ -422,6 +490,38 @@ mod tests {
             },
             signer,
         ))
+    }
+
+    #[test]
+    fn p2wsh_release_fits_each_witness_script_limit() -> Result<()> {
+        use bitcoin::script::Instruction;
+        let profiles = release_profiles(false)?;
+        assert_eq!(profiles.len(), 8);
+        for (i, profile) in profiles.iter().enumerate() {
+            let bytes = release_script(
+                &[1; 64],
+                &[2; 32],
+                profile,
+                &vec![[3; 32]; profile.n],
+                i == 0,
+            )?;
+            let script = bitcoin::Script::from_bytes(&bytes);
+            assert_eq!(profile.bits, 64);
+            assert!(script.len() <= 3600);
+            assert!(profile.witness_items() + usize::from(i == 0) <= 100);
+            let mut ops = 0;
+            for op in script.instructions() {
+                if let Instruction::Op(code) = op?
+                    && code.to_u8() > 0x60
+                {
+                    ops += 1;
+                }
+            }
+            assert_eq!(ops, if i == 0 { 197 } else { 200 });
+        }
+        assert_eq!(release_price(&profiles), 14_677);
+        assert_eq!(profiles.iter().map(nodes).sum::<u128>(), 3232);
+        Ok(())
     }
 
     #[test]
@@ -451,14 +551,14 @@ mod tests {
         let root = manifest(data.len(), std::slice::from_ref(&s))?;
         let parent = [42; 32];
         let p = Budget::candidate(3216)?.unwrap().release;
-        let receiver = Signer::new(p.clone());
-        let ends = receiver.ends.clone();
+        let receiver: Vec<_> = p.iter().cloned().map(Signer::new).collect();
+        let ends: Vec<_> = receiver.iter().map(|s| s.ends.clone()).collect();
         let pad = PadKey::new();
         let pin = pad.pin();
         let pending = pad.seal(&root, &data, vec![(signer, s.slot)])?;
         let ciphertext = pending.ciphertext().to_vec();
         let items = pending.release(&parent, &ciphertext, receiver)?;
-        let get = |r, id, ct: &[u8], w: &[Vec<u8>]| unseal(r, id, ct, &pin, &p, &ends, w);
+        let get = |r, id, ct: &[u8], w: &[Witness]| unseal(r, id, ct, &pin, &p, &ends, w);
         let mut plain = get(&root, &parent, &ciphertext, &items)?;
         let nodes = plain.as_slice();
         assert_eq!(nodes.len(), 32 * 308);
@@ -481,18 +581,25 @@ mod tests {
         changed[3] ^= 1;
         assert!(get(&root, &parent, &changed, &items).is_err());
         let mut wrong_key = items.clone();
-        wrong_key.last_mut().unwrap()[0] ^= 1;
+        wrong_key[0].last_mut().unwrap()[0] ^= 1;
         assert!(get(&root, &parent, &ciphertext, &wrong_key).is_err());
         assert!(get(&root, &parent, &ciphertext, &items[..items.len() - 1]).is_err());
+        let mut swapped = items.clone();
+        swapped.swap(1, 2);
+        assert!(get(&root, &parent, &ciphertext, &swapped).is_err());
         let mut damaged = items;
-        damaged.iter_mut().find(|x| x.len() == 32).unwrap().pop();
+        damaged[0].iter_mut().find(|x| x.len() == 32).unwrap().pop();
         assert!(get(&root, &parent, &ciphertext, &damaged).is_err());
 
         let (s, signer) = inner()?;
         let pending = PadKey::new().seal(&root, &data, vec![(signer, s.slot)])?;
         let mut wrong = pending.ciphertext().to_vec();
         wrong[0] ^= 1;
-        assert!(pending.release(&parent, &wrong, Signer::new(p)).is_err());
+        assert!(
+            pending
+                .release(&parent, &wrong, p.into_iter().map(Signer::new).collect())
+                .is_err()
+        );
         Ok(())
     }
 
@@ -551,7 +658,14 @@ mod tests {
             assert_eq!(bits, n * 8);
             assert_eq!(b.packet, 32 * bits.div_ceil(lookup::BITS));
             assert!(b.nodes + 2 * bits as u128 + (1 << lookup::BITS) <= b.original_nodes);
-            assert_eq!(b.totals(), (b.packet.div_ceil(PAGE) + 2, wu, vb));
+            assert_eq!(
+                b.totals(),
+                (b.packet.div_ceil(PAGE) + 2, wu + 5081, vb + 1271)
+            );
+            assert_eq!(
+                Budget::taproot(n, true)?.unwrap().totals(),
+                (b.packet.div_ceil(PAGE) + 2, wu, vb)
+            );
             assert!(vb < 25 * n);
         }
         assert_eq!(lookup::public_bytes(640000, 1)?, 14_956_508_416);
@@ -570,7 +684,10 @@ mod tests {
             let Inner::Chains(inner) = &b.inner else {
                 panic!("expected Winternitz slots")
             };
-            assert_eq!(b.nodes, population(inner)? + nodes(&b.release) + 2);
+            assert_eq!(
+                b.nodes,
+                population(inner)? + b.release.iter().map(nodes).sum::<u128>() + 2
+            );
             assert_eq!(b.carriers.len(), b.packet.div_ceil(PAGE));
             let weights = b
                 .carriers
@@ -582,7 +699,11 @@ mod tests {
             assert_eq!(wu, weights.iter().sum::<usize>());
             assert_eq!(vb, weights.iter().map(|w| w.div_ceil(4)).sum::<usize>());
             if n == 80000 {
-                assert_eq!((txs, wu, vb), (10, 2_974_361, 743_591));
+                assert_eq!((txs, wu, vb), (10, 2_979_442, 744_862));
+                assert_eq!(
+                    Budget::taproot(n, false)?.unwrap().totals(),
+                    (10, 2_974_361, 743_591)
+                );
             }
         }
         Ok(())

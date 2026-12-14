@@ -50,14 +50,45 @@ fn read_page(program_bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn sponsor(secret: &Key) -> PathSpend {
-    let script =
-        ScriptBuf::from_bytes([&[0xa8, 32][..], &crate::hash(&[secret]), &[0x87]].concat());
+fn p2wsh(script: Vec<u8>) -> PathSpend {
+    let address =
+        Address::p2wsh(bitcoin::Script::from_bytes(&script), Network::Regtest).to_string();
     PathSpend {
-        address: Address::p2wsh(&script, Network::Regtest).to_string(),
-        script: script.into_bytes(),
+        address,
+        script,
         control: vec![],
     }
+}
+
+fn sponsor(secret: &Key) -> PathSpend {
+    p2wsh([&[0xa8, 32][..], &crate::hash(&[secret]), &[0x87]].concat())
+}
+
+/// A Tapscript control block is required only for the comparison mode.
+/// Every P2WSH shard must match its own agreed outpoint, in roster order.
+fn confirmed_release(
+    tx: &Transaction,
+    paths: &[PathSpend],
+    coins: &HashMap<String, OutPoint>,
+) -> Result<Vec<Witness>> {
+    ensure!(tx.input.len() == paths.len(), "incomplete release");
+    let mut witnesses = Vec::with_capacity(paths.len());
+    for path in paths {
+        let outpoint = coins.get(&path.address).context("unknown release output")?;
+        let input = tx
+            .input
+            .iter()
+            .find(|i| i.previous_output == *outpoint)
+            .context("missing release outpoint")?;
+        let mut witness = input.witness.to_vec();
+        ensure!(
+            (path.control.is_empty() || witness.pop().as_ref() == Some(&path.control))
+                && witness.pop().as_ref() == Some(&path.script),
+            "wrong funded release"
+        );
+        witnesses.push(witness);
+    }
+    Ok(witnesses)
 }
 
 // One leaf with the BIP341 example NUMS internal key. Carriers pay for
@@ -369,7 +400,7 @@ pub fn replay(
     all: bool,
 ) -> Result<ReplayResult> {
     // Everything funded here depends only on parameters and fresh setup
-    // randomness. No proof bytes are read before the release is funded.
+    // randomness. The signer consumes the proof after funding confirms.
     let Setup {
         root,
         private,
@@ -385,20 +416,22 @@ pub fn replay(
             lookup::setup(*bits)?
         }
     };
-    let signer = Signer::new(budget.release.clone());
-    let ends = signer.ends.clone();
+    let signers: Vec<_> = budget.release.iter().cloned().map(Signer::new).collect();
+    let ends: Vec<_> = signers.iter().map(|s| s.ends.clone()).collect();
     let pad = PadKey::new();
     let pin = pad.pin();
-    let release = path(
-        vec![release_script(&root, &pin, &budget.release, &ends)?],
-        0,
-    )?;
+    let mut release = vec![];
+    for (i, profile) in budget.release.iter().enumerate() {
+        let script = release_script(&root, &pin, profile, &ends[i], i == 0)?;
+        release.push(if budget.release_inputs() == 1 {
+            path(vec![script], 0)?
+        } else {
+            p2wsh(script)
+        });
+    }
     let fee_secret = random_key();
     let fee = sponsor(&fee_secret);
-    let locks: Vec<_> = locks
-        .iter()
-        .map(|k| path(vec![[&[0xa8, 32][..], k, &[0x87]].concat()], 0))
-        .collect::<Result<_>>()?;
+    let locks = locks.map(|k| p2wsh([&[0xa8, 32][..], &k, &[0x87]].concat()));
     let node = Node::start(bin, false)?;
     node.rpc("createwallet", &["encoding"])?;
     let mining = node.rpc("getnewaddress", &[])?;
@@ -406,17 +439,13 @@ pub fn replay(
     node.mine(mining, 101)?;
     let value = budget.carriers.iter().map(|&w| page_value(w)).sum::<u64>()
         + 2 * budget.parent_wu.div_ceil(4) as u64;
-    let coins = fund_values(
-        &node,
-        mining,
-        &[
-            (&fee.address, value),
-            (&release.address, 150_000),
-            (&locks[0].address, 150_000),
-            (&locks[1].address, 150_000),
-        ],
-    )?;
-
+    let mut payments: Vec<(&str, u64)> = vec![
+        (&fee.address, value),
+        (&locks[0].address, 150_000),
+        (&locks[1].address, 150_000),
+    ];
+    payments.extend(release.iter().map(|r| (r.address.as_str(), 10_000)));
+    let coins = fund_values(&node, mining, &payments)?;
     let mut measured = Measured::default();
     let pending = match private {
         Private::Chains(signers) => pad.seal(&root, data, signers)?,
@@ -450,37 +479,34 @@ pub fn replay(
     let confirmed = measured.mine(&node, mining, &carriers)?;
     let packet = collect(&parent, &confirmed, budget.packet)?;
     let id = parent_id.to_byte_array();
-    let w = pending.release(&id, &packet, signer)?;
-    let mut wrong_key = w.clone();
-    wrong_key.last_mut().context("missing pad key")?[0] ^= 1;
-    reject(
-        &node,
-        serialize_hex(&spend(&[(&release, &wrong_key)], &coins)),
-    )?;
-    let mut damaged = w.clone();
+    let witnesses = pending.release(&id, &packet, signers)?;
+    let release_tx = |parts: &[Witness]| {
+        let inputs: Vec<_> = release
+            .iter()
+            .zip(parts)
+            .map(|(p, w)| (p, w.as_slice()))
+            .collect();
+        spend(&inputs, &coins)
+    };
+    let mut wrong_key = witnesses.clone();
+    wrong_key[0].last_mut().context("missing pad key")?[0] ^= 1;
+    reject(&node, serialize_hex(&release_tx(&wrong_key)))?;
+    let mut damaged = witnesses.clone();
     damaged
+        .last_mut()
+        .context("missing release input")?
         .iter_mut()
         .find(|v| v.len() == 32)
         .context("missing release opening")?
         .pop();
-    reject(
-        &node,
-        serialize_hex(&spend(&[(&release, &damaged)], &coins)),
-    )?;
-    let tx = spend(&[(&release, &w)], &coins);
+    reject(&node, serialize_hex(&release_tx(&damaged)))?;
+    let tx = release_tx(&witnesses);
     ensure!(
         tx.weight().to_wu() as usize <= budget.release_wu,
         "release exceeds ceiling"
     );
     let signed = measured.mine(&node, mining, &[tx])?.remove(0);
-    let mut witness = signed.input[0].witness.to_vec();
-    ensure!(
-        signed.input[0].previous_output == coins[&release.address]
-            && witness.pop().as_ref() == Some(&release.control)
-            && witness.pop().as_ref() == Some(&release.script),
-        "wrong funded release"
-    );
-
+    let witness = confirmed_release(&signed, &release, &coins)?;
     let plain = unseal(&root, &id, &packet, &pin, &budget.release, &ends, &witness)?;
     let (proof, labels, bit, label) = match receiver {
         Receiver::Chains(public, dir) => {
@@ -529,6 +555,30 @@ mod tests {
             })
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn release_is_complete_and_ordered_by_its_funded_roster() -> Result<()> {
+        let paths = [sponsor(&[1; 32]), sponsor(&[2; 32])];
+        let coins = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                (
+                    p.address.clone(),
+                    OutPoint::new(Txid::all_zeros(), i as u32),
+                )
+            })
+            .collect();
+        let a = vec![vec![3; 32]];
+        let b = vec![vec![4; 32]];
+        let mut tx = spend(&[(&paths[1], &b), (&paths[0], &a)], &coins);
+        assert_eq!(confirmed_release(&tx, &paths, &coins)?, vec![a, b]);
+        tx.input[1].previous_output = tx.input[0].previous_output;
+        assert!(confirmed_release(&tx, &paths, &coins).is_err());
+        tx.input.pop();
+        assert!(confirmed_release(&tx, &paths, &coins).is_err());
         Ok(())
     }
 

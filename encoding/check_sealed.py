@@ -34,7 +34,7 @@ def tail(opened, omitted, height):
     return placements.bit_length() - 1, n * (1 + max(distances)), distances
 
 
-def release():
+def taproot_release():
     bits, nodes, distances = tail(91, 25, 69)
     assert (bits, nodes, sum(distances)) == (512, 6844, 2090)
     # All selectors are bounded by 115, so each fits one ScriptNum byte.
@@ -46,6 +46,25 @@ def release():
     )
     items = size(2 * m + 3) + (33 + 2) * m + 33
     return 4 * (4 + 1 + 41 + 1 + 43 + 4) + 2 + items + size(script) + script + 66
+
+
+def release():
+    # All signatures use explicit width guards. OP_1 through OP_16 and
+    # data pushes do not count toward the P2WSH limit of 201 opcodes.
+    weight = 4 * (4 + 1 + 1 + 43 + 4) + 2
+    vertices = 2
+    for i in range(8):
+        m, r = (15, 12) if i == 0 else (16, 9)
+        bits, nodes, distances = tail(m, r, 15)
+        vertices += nodes
+        hashes = sum((d + 1) // 2 for d in distances)
+        ops = 2 + 8 * m + hashes + (r + 1) // 2 + 5 * (i == 0)
+        script = 5 + 10 * m + 33 * (m + r) + hashes + (r + 1) // 2 + 105 * (i == 0)
+        assert bits == 64 and ops <= 201 and script <= 3600
+        assert 2 * m + (i == 0) <= 100
+        weight += 4 * 41 + 1 + 35 * m + 33 * (i == 0) + size(script) + script
+    assert vertices == 3234
+    return weight
 
 
 def price(packet):
@@ -73,16 +92,16 @@ def main():
     assert (full, last) == (298, 136)
     last_bits, last_nodes, _ = tail(177, 43, 100)
     assert (last_bits, last_nodes) == (8 * last, 17820)
-    assert release() == 9596
-    nodes = 6844 + 2
-    assert full * 382 * 101 + last_nodes + nodes == 11_522_102
+    assert taproot_release() == 9596 and release() == 14677
+    nodes = 3232 + 2
+    assert full * 382 * 101 + last_nodes + nodes == 11_518_490
     mirror = 317 * 382 * 101 + 192 * 79
     compact = price(32 * (full * 308 + 177))
-    assert compact == (10, 2_974_361, 743_591)
+    assert compact == (10, 2_979_442, 744_862)
     full, last = divmod(payload * 8, BITS)
     slots = full + bool(last)
     direct = price(32 * slots)
-    assert direct == (6, 1_596_733, 399_184)
+    assert direct == (6, 1_601_814, 400_455)
     table, pairs = dictionary(BITS)
     short_table, short_pairs = dictionary(last)
     public = full * (table + 4 * (1 << BITS)) + short_table + 4 * (1 << last)

@@ -1,6 +1,6 @@
 # Efficient Bitcoin encoding for Garbled STARK verifiers
 
-For 80,000 proof bytes the opt-in [direct lookup](sealed-direct.md) budgets **4.98980 vB/B** and the [staged Winternitz method](sealed.md) budgets **9.29489 vB/B**. Both publish the encrypted openings first. Bitcoin checks a strict Winternitz release and the evaluator checks each proof opening offchain. Use the single-stage layouts below when Script must enforce every proof opening.
+For 80,000 proof bytes the opt-in [direct lookup](sealed-direct.md) budgets **5.00569 vB/B** and the [staged Winternitz method](sealed.md) budgets **9.310775 vB/B**. Both publish the encrypted openings first. Bitcoin checks a strict Winternitz release and the evaluator checks each proof opening offchain. Use the single-stage layouts below when Script must enforce every proof opening.
 
 The default `compact` layout publishes **268 proof bytes per one-time slot**. The signer can budget **94,392 vB for a full 3,216-byte standard Assert**, or **29.35075 vB/B**. This saves 7.36% against mirrored radix 101. The [calculator](winternitz/src/plan.rs) prices the actual last slot and rounds each transaction separately. An 80,000-byte counter measured **28.96555 vB/B** in Bitcoin Core.
 

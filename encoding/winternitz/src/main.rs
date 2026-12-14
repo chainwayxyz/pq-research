@@ -37,6 +37,9 @@ enum Command {
         /// sealed-direct, sealed, compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
         #[arg(long, default_value = "compact")]
         method: String,
+        /// Benchmark a single Taproot release instead of the hash-only P2WSH release.
+        #[arg(long)]
+        taproot_release: bool,
         #[arg(long)]
         direct_miner: bool,
         /// Allow extra standard transactions to reduce the number of publication blocks.
@@ -67,6 +70,9 @@ enum Command {
         /// sealed-direct, sealed, compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
         #[arg(long, default_value = "compact")]
         method: String,
+        /// Benchmark a single Taproot release instead of the hash-only P2WSH release.
+        #[arg(long)]
+        taproot_release: bool,
         #[arg(long)]
         direct_miner: bool,
         /// Allow extra standard transactions to reduce the number of publication blocks.
@@ -87,15 +93,19 @@ fn publication(
     bytes: usize,
     miner: bool,
     pack: bool,
+    taproot: bool,
 ) -> Result<(Layout, Option<Budget>)> {
     if !matches!(name, "sealed" | "sealed-direct") {
+        ensure!(!taproot, "--taproot-release requires a staged method");
         return Ok((name.parse()?, None));
     }
     ensure!(
         !miner && !pack,
         "sealed uses standard commit, reveal and release transactions"
     );
-    let budget = if name == "sealed-direct" {
+    let budget = if taproot {
+        Budget::taproot(bytes, name == "sealed-direct")?
+    } else if name == "sealed-direct" {
         Budget::direct(bytes)?
     } else {
         Budget::candidate(bytes)?
@@ -115,8 +125,13 @@ fn print_sealed(n: usize, b: &Budget, details: bool, copies: u128) -> Result<()>
         n * 8,
         vb as f64 / n as f64
     );
+    let release = if b.release_inputs() == 1 {
+        "one Taproot input"
+    } else {
+        "eight P2WSH inputs"
+    };
     println!(
-        "{} encrypted B, 1 commitment, {} carriers, 1 strict release (actual size depends on fresh keys)",
+        "{} encrypted B, 1 commitment, {} data tx, 1 strict release with {release}",
         b.packet,
         b.carriers.len()
     );
@@ -135,7 +150,7 @@ fn print_sealed(n: usize, b: &Budget, details: bool, copies: u128) -> Result<()>
             Inner::Direct(bits) => {
                 let size = lookup::public_bytes(*bits, copies)?;
                 println!(
-                    "{} direct symbols of up to {} bits, {} release nodes, {} label locks across {copies} copies, {} mirrored nodes",
+                    "{} direct symbols of up to {} bits, {} release nodes, {} label locks in total, {} mirrored nodes",
                     bits.div_ceil(lookup::BITS),
                     lookup::BITS,
                     b.nodes,
@@ -145,7 +160,8 @@ fn print_sealed(n: usize, b: &Budget, details: bool, copies: u128) -> Result<()>
                 size
             }
         };
-        println!("{size} public converter B across {copies} verifier copies");
+        let unit = if copies == 1 { "copy" } else { "copies" };
+        println!("{size} public converter B across {copies} verifier {unit}");
         println!(
             "{} WU commitment, {} WU carriers, {} WU release ceiling",
             b.parent_wu,
@@ -162,6 +178,7 @@ fn main() -> Result<()> {
             mut bytes,
             payload,
             method,
+            taproot_release,
             direct_miner,
             pack_blocks: pack,
             details,
@@ -173,7 +190,8 @@ fn main() -> Result<()> {
                 bytes.push(data.len());
             }
             for n in bytes {
-                let (method, staged) = publication(&method, n, direct_miner, pack)?;
+                let (method, staged) =
+                    publication(&method, n, direct_miner, pack, taproot_release)?;
                 if let Some(b) = staged {
                     print_sealed(n, &b, details, copies as u128)?;
                     continue;
@@ -311,6 +329,7 @@ fn main() -> Result<()> {
             proof,
             bin_dir,
             method,
+            taproot_release,
             direct_miner,
             pack_blocks: pack,
             recover_to,
@@ -318,7 +337,8 @@ fn main() -> Result<()> {
             all_slots,
         } => {
             let data = fs::read(&proof)?;
-            let (method, staged) = publication(&method, data.len(), direct_miner, pack)?;
+            let (method, staged) =
+                publication(&method, data.len(), direct_miner, pack, taproot_release)?;
             let sealed = staged.is_some();
             let r = if let Some(b) = staged {
                 let result = sealed::replay(

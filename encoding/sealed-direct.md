@@ -4,15 +4,17 @@
 
 | Proof bytes | Openings | Publication tx | Upper vB | vB/B | Public tables with one copy |
 |---:|---:|---:|---:|---:|---:|
-| 268 | 165 | 3 | 3,944 | 14.71642 | 49,978,368 B |
-| 3,216 | 1,980 | 3 | 18,548 | 5.76741 | 601,236,096 B |
-| 65,104 | 40,064 | 6 | 325,424 | 4.99853 | 12,171,763,712 B |
-| 80,000 | 49,231 | 6 | **399,184** | **4.98980** | **14,956,508,416 B** |
-| 81,920 | 50,413 | 7 | 408,842 | 4.99075 | 15,315,569,984 B |
+| 268 | 165 | 3 | 5,215 | 19.45896 | 49,978,368 B |
+| 3,216 | 1,980 | 3 | 19,819 | 6.16262 | 601,236,096 B |
+| 65,104 | 40,064 | 6 | 326,695 | 5.01805 | 12,171,763,712 B |
+| 80,000 | 49,231 | 6 | **400,455** | **5.00569** | **14,956,508,416 B** |
+| 81,920 | 50,413 | 7 | 410,113 | 5.00626 | 15,315,569,984 B |
 
-The 80,000-byte budget includes the entire proof-dependent commitment (964 WU), four carrier spends (1,586,173 WU) and the release (up to 9,596 WU). Round each transaction separately. As in the other measurements, initial funding, settlement and production authorization are separate. Short inputs can exceed 25 vB/B. Use `size` for the exact requested length. The planner explicitly reports any fallback to `compact-strict`.
+The 80,000-byte budget includes the entire proof-dependent commitment (964 WU), four carrier spends (1,586,173 WU) and the release (up to 14,677 WU). Round each transaction separately. As in the other measurements, initial funding, settlement and production authorization are separate. Short inputs can exceed 25 vB/B. Use `size` for the exact requested length. The planner explicitly reports any fallback to `compact-strict`.
 
-Bitcoin Core 32.1 confirmed the 268-byte counter in 15,775 WU and 3,944 vB. The 3,216-byte counter used 74,190 WU and 18,548 vB. All 2,144 and 25,728 labels respectively passed their locks. Both runs recovered every proof byte.
+Bitcoin Core 32.1 confirmed an eight-input P2WSH release for the 268-byte counter. The publication took 20,854 WU and 5,214 vB (19.45522 vB/B) and all 2,144 labels authenticated.
+
+The optional single-input Taproot comparison reduces the release ceiling by 1,271 vB. With that setting, Bitcoin Core 32.1 confirmed the 268-byte counter in 15,775 WU and 3,944 vB and the 3,216-byte counter in 74,190 WU and 18,548 vB. Both runs authenticated every label and recovered every proof byte.
 
 ## How a single opening yields 13 labels
 
@@ -46,7 +48,7 @@ $$
 - Sample each ciphertext row and tag independently. Program the SHA-512 pad output at its secret parent key so the row decodes to the chosen left key and the published tag. Program the label outputs and their SHA-256 locks as well. Absent aliases these are the real distributions. In a reference experiment activate those replies only as their secrets are revealed. On a signed interval the unique active value at each node is the selected substring. Every different value contains at least one undisclosed independent key. In the reference transcript the inactive XOR is uniform even given the selected keys, public masks and all selected labels. Each lookup query specifies its own context, interval and domain. At most $U$ inactive row inputs are possible there, or one hidden key at a label address. Untagged SHA-256 queries can target at most $N+L$ hidden inputs. The squared query mass on differing addresses is at most $M/D$ in expectation. The hybrid costs at most $2q\sqrt{M/D}$ in norm.
 - For unprogrammed SHA-256 queries, avoid the sampled chain vertices and label lock digests. For unprogrammed label queries, avoid the prescribed label for that address as a 32-byte prefix. The independent marking argument in the [chain comparison](chain-security.md) costs at most another $2q\sqrt{M/D}$. Successful new chain paths, alternate label preimages and inactive labels are now excluded. Even a new token for the same decoded value would have to change a child key somewhere, since every parent is the XOR of its children. It must therefore change at least one leaf key and still produce the same locked label. The avoiding experiment excludes that event. Squaring the sum of the two norm bounds gives the stated term.
 
-For 80,000 bytes and one copy, $N=6{,}846$, $L=1{,}280{,}000$, $M=1{,}295{,}038$ and $A=4{,}946{,}542{,}385{,}503$. At $q=2^{100}+9{,}790$ the component estimate is $2.88\times10^{-10}$. The mirrored chain-only estimate at the same length is $2.72\times10^{-9}$. The planner compares the one-copy target count to the corresponding mirrored node count. Recalculate $L$ for more copies or concurrent deployments. The extra setup and digest binding assumptions and the [release limitations](sealed.md#what-the-security-comparison-covers) still apply. These estimates are conditional research arguments. They do not constitute a post-quantum reduction for a complete bridge.
+For 80,000 bytes and one copy, $N=3{,}234$, $L=1{,}280{,}000$, $M=1{,}291{,}426$ and $A=4{,}937{,}277{,}462{,}829$. At $q=2^{100}+9{,}790$ the component estimate is $2.87\times10^{-10}$. The mirrored chain-only estimate at the same length is $2.72\times10^{-9}$. The planner compares the one-copy target count to the corresponding mirrored node count. Recalculate $L$ for more copies or concurrent deployments. The extra setup and digest binding assumptions and the [release limitations](sealed.md#what-the-security-comparison-covers) still apply. These estimates are conditional research arguments. They do not constitute a post-quantum reduction for a complete bridge.
 
 **Never sign twice with a master.** Combining different disclosures can reveal more leaf keys. Exposing both choices during setup audits or cut-and-choose is also outside this model. The receiver must check the data and every lock before accepting. A signer who controls its own release key can authorize an unusable packet. A release spend alone cannot establish a valid proof.
 
