@@ -161,3 +161,33 @@ fn sealed_confirmed_labels_with_short_tail() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "starts Bitcoin Core from CORE_BIN and authenticates the complete direct dictionary"]
+fn sealed_direct_confirmed_labels_across_table_blocks() -> Result<()> {
+    let bin = PathBuf::from(std::env::var_os("CORE_BIN").context("set CORE_BIN")?);
+    let proof: Vec<_> = (0..268).map(|i| (0xa7 + i * 69) as u8).collect();
+    let b = winternitz::sealed::Budget::direct(proof.len())?.unwrap();
+    let tmp = tempfile::tempdir()?;
+    let recovered = tmp.path().join("recovered");
+    let labels = tmp.path().join("labels");
+    let result = winternitz::replay::sealed::replay(
+        &bin,
+        &proof,
+        &b,
+        Some(&recovered),
+        Some(&labels),
+        true,
+    )?;
+    let (txs, wu, vb) = b.totals();
+    assert_eq!(
+        (result.txs, result.blocks, result.labels),
+        (txs, 3, proof.len() * 8)
+    );
+    assert!(result.weight <= wu && result.vbytes <= vb && vb < 25 * proof.len());
+    assert_eq!(fs::read(recovered)?, proof);
+    // Direct labels are independent full-width keys. The receiver checks
+    // their SHA-256 locks instead of encoding the proof in a label bit.
+    assert_eq!(fs::metadata(labels)?.len() as usize, proof.len() * 8 * 32);
+    Ok(())
+}

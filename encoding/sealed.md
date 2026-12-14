@@ -4,6 +4,8 @@
 
 The staged method budgets **743,591 vB, or 9.29489 vB/B**, for 80,000 proof bytes. This includes all ten post-setup transactions. The denominator is always the uncompressed proof length, independent of the contents.
 
+The [direct lookup variant](sealed-direct.md) replaces the inner placements with 13-bit one-time symbols. It uses the same carrier and release flow.
+
 ## Order of operations
 
 1. **Before the proof is known**, agree on the length, ordered compact-strict slots, independent 32-byte chain starts, public endpoints and converter material. Keep the starts private. Commit the public setup to the guarded release script with a 64-byte push and `OP_DROP`. Include a width-checked SHA-256 lock for a fresh, private 32-byte pad key in the same script. Fund the one-time release and register its separate fee outpoint. All participants must verify the setup and funded script. Each release and each inner roster can sign once.

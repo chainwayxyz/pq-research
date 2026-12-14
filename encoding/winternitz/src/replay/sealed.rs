@@ -5,7 +5,10 @@ use super::*;
 use crate::{
     plan::STANDARD,
     random_key,
-    sealed::{Budget, PAGE, PadKey, PublicSlot, manifest, read_slot, release_script, unseal},
+    sealed::{
+        Budget, Inner, PAGE, PadKey, PublicSlot, Root, lookup::Master, manifest, read_slot,
+        release_script, unseal,
+    },
 };
 use bitcoin::{
     Txid,
@@ -15,6 +18,8 @@ use bitcoin::{
     script::{Builder, Instruction, PushBytes},
 };
 use sha2::{Digest, Sha512};
+
+mod lookup;
 
 fn program(data: &[u8]) -> Result<ScriptBuf> {
     ensure!(
@@ -213,11 +218,21 @@ impl Measured {
     }
 }
 
+enum Private {
+    Chains(Vec<(Signer, Slot)>),
+    Direct(Master),
+}
+
+enum Receiver {
+    Chains(Vec<PublicSlot>, TempDir),
+    Direct(lookup::Book),
+}
+
 struct Setup {
-    public: Vec<PublicSlot>,
-    signers: Vec<(Signer, Slot)>,
+    root: Root,
+    private: Private,
+    receiver: Receiver,
     locks: Pair,
-    dir: TempDir,
 }
 
 /// Bound the number of large converter tapes in memory. Workers share
@@ -247,7 +262,7 @@ fn ordered_map<T: Sync, U: Send>(
     })
 }
 
-fn setup(plan: &Plan, all: bool) -> Result<Setup> {
+fn setup(plan: &Plan, bytes: usize, all: bool) -> Result<Setup> {
     let dir = tempfile::tempdir()?;
     let inputs: Vec<_> = plan.iter().flatten().enumerate().collect();
     let prepared = ordered_map(&inputs, |&(i, input)| {
@@ -280,10 +295,10 @@ fn setup(plan: &Plan, all: bool) -> Result<Setup> {
         public.push(entry);
     }
     Ok(Setup {
-        public,
-        signers,
+        root: manifest(bytes, &public)?,
+        private: Private::Chains(signers),
+        receiver: Receiver::Chains(public, dir),
         locks: locks.context("missing verifier locks")?,
-        dir,
     })
 }
 
@@ -356,12 +371,20 @@ pub fn replay(
     // Everything funded here depends only on parameters and fresh setup
     // randomness. No proof bytes are read before the release is funded.
     let Setup {
-        public,
-        signers,
+        root,
+        private,
+        receiver,
         locks,
-        dir,
-    } = setup(&budget.inner, all || labels_out.is_some())?;
-    let root = manifest(data.len(), &public)?;
+    } = match &budget.inner {
+        Inner::Chains(plan) => setup(plan, data.len(), all || labels_out.is_some())?,
+        Inner::Direct(bits) => {
+            ensure!(
+                data.len().checked_mul(8) == Some(*bits),
+                "wrong direct proof length"
+            );
+            lookup::setup(*bits)?
+        }
+    };
     let signer = Signer::new(budget.release.clone());
     let ends = signer.ends.clone();
     let pad = PadKey::new();
@@ -395,7 +418,10 @@ pub fn replay(
     )?;
 
     let mut measured = Measured::default();
-    let pending = pad.seal(&root, data, signers)?;
+    let pending = match private {
+        Private::Chains(signers) => pad.seal(&root, data, signers)?,
+        Private::Direct(master) => pad.encrypt(&root, &master.sign(data)?),
+    };
     ensure!(
         pending.ciphertext().len() == budget.packet,
         "packet price mismatch"
@@ -456,8 +482,12 @@ pub fn replay(
     );
 
     let plain = unseal(&root, &id, &packet, &pin, &budget.release, &ends, &witness)?;
-    let (proof, labels, bit, label) =
-        translate(&public, dir.path(), &plain, data.len(), labels_out)?;
+    let (proof, labels, bit, label) = match receiver {
+        Receiver::Chains(public, dir) => {
+            translate(&public, dir.path(), &plain, data.len(), labels_out)?
+        }
+        Receiver::Direct(book) => book.translate(&plain, labels_out)?,
+    };
     ensure!(proof == data, "recovered proof differs");
     let witness = [label.to_vec()];
     reject(

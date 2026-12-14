@@ -14,7 +14,7 @@ use winternitz::{
         publication_blocks, resources, totals,
     },
     replay::{Translation, replay, sealed},
-    sealed::Budget,
+    sealed::{Budget, Inner, lookup},
 };
 
 #[derive(Parser)]
@@ -34,7 +34,7 @@ enum Command {
         /// Read a local proof file. Sealed release sizes depend on fresh randomness.
         #[arg(long)]
         payload: Option<PathBuf>,
-        /// sealed, compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
+        /// sealed-direct, sealed, compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
         #[arg(long, default_value = "compact")]
         method: String,
         #[arg(long)]
@@ -64,7 +64,7 @@ enum Command {
         proof: PathBuf,
         #[arg(long)]
         bin_dir: PathBuf,
-        /// sealed, compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
+        /// sealed-direct, sealed, compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
         #[arg(long, default_value = "compact")]
         method: String,
         #[arg(long)]
@@ -88,14 +88,18 @@ fn publication(
     miner: bool,
     pack: bool,
 ) -> Result<(Layout, Option<Budget>)> {
-    if name != "sealed" {
+    if !matches!(name, "sealed" | "sealed-direct") {
         return Ok((name.parse()?, None));
     }
     ensure!(
         !miner && !pack,
         "sealed uses standard commit, reveal and release transactions"
     );
-    let budget = Budget::candidate(bytes)?;
+    let budget = if name == "sealed-direct" {
+        Budget::direct(bytes)?
+    } else {
+        Budget::candidate(bytes)?
+    };
     if budget.is_none() {
         println!(
             "using compact-strict for this length to preserve the chain and transaction budgets"
@@ -117,15 +121,30 @@ fn print_sealed(n: usize, b: &Budget, details: bool, copies: u128) -> Result<()>
         b.carriers.len()
     );
     if details || copies > 1 {
-        let r = resources(&b.inner)?;
-        let size = r
-            .bytes_per_copy
-            .checked_mul(copies)
-            .context("converter byte count overflow")?;
-        println!(
-            "{} inner slots, {} total chain nodes including release, {} mirrored nodes",
-            r.slots, b.nodes, b.original_nodes
-        );
+        let size = match &b.inner {
+            Inner::Chains(inner) => {
+                let r = resources(inner)?;
+                println!(
+                    "{} inner slots, {} total chain nodes including release, {} mirrored nodes",
+                    r.slots, b.nodes, b.original_nodes
+                );
+                r.bytes_per_copy
+                    .checked_mul(copies)
+                    .context("converter byte count overflow")?
+            }
+            Inner::Direct(bits) => {
+                let size = lookup::public_bytes(*bits, copies)?;
+                println!(
+                    "{} direct symbols of up to {} bits, {} release nodes, {} label locks across {copies} copies, {} mirrored nodes",
+                    bits.div_ceil(lookup::BITS),
+                    lookup::BITS,
+                    b.nodes,
+                    2 * (*bits as u128) * copies,
+                    b.original_nodes
+                );
+                size
+            }
+        };
         println!("{size} public converter B across {copies} verifier copies");
         println!(
             "{} WU commitment, {} WU carriers, {} WU release ceiling",

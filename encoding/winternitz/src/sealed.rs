@@ -14,6 +14,8 @@ use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use sha2::{Digest, Sha512};
 
+pub mod lookup;
+
 const DOMAIN: &[u8] = b"pq-research/sealed/v4";
 const HEADER: usize = 64;
 // One standard single-input script-path spend. The maximum includes
@@ -52,8 +54,14 @@ fn population(plan: &Plan) -> Result<u128> {
     })
 }
 
+pub enum Inner {
+    Chains(Plan),
+    /// Total number of proof bits, including the short final symbol.
+    Direct(usize),
+}
+
 pub struct Budget {
-    pub inner: Plan,
+    pub inner: Inner,
     pub nodes: u128,
     pub original_nodes: u128,
     pub packet: usize,
@@ -67,7 +75,16 @@ impl Budget {
     /// Use the original guarded planner if there is no gain, a second parent
     /// would be required, or the extra release key would increase exposure.
     pub fn candidate(bytes: usize) -> Result<Option<Self>> {
-        let inner = plan(bytes, Layout::CompactStrict, STANDARD)?;
+        Self::price(bytes, false)
+    }
+
+    pub fn direct(bytes: usize) -> Result<Option<Self>> {
+        Self::price(bytes, true)
+    }
+
+    fn price(bytes: usize, direct: bool) -> Result<Option<Self>> {
+        let baseline = plan(bytes, Layout::CompactStrict, STANDARD)?;
+        let previous = totals(&baseline).2;
         let original = plan(bytes, Layout::Mirror, STANDARD)?;
         let original_nodes = population(&original)?;
         let anchor = plan(HEADER, Layout::CompactStrict, STANDARD)?;
@@ -80,16 +97,32 @@ impl Budget {
             "invalid release parameters"
         );
         // The pad key and its SHA-256 pin form a one-step chain.
-        let nodes = population(&inner)? + nodes(&release) + 2;
-        if nodes > original_nodes {
-            return Ok(None);
-        }
-        let mut packet = 0usize;
-        for i in inner.iter().flatten() {
-            let p = Profile::new(i.method)?;
-            let add = 32 * openings(&p) * i.slots.len();
-            packet = packet.checked_add(add).context("packet too large")?;
-        }
+        let release_nodes = nodes(&release) + 2;
+        let (inner, nodes, packet) = if direct {
+            let bits = bytes * 8;
+            let packet = bits
+                .div_ceil(lookup::BITS)
+                .checked_mul(32)
+                .context("packet too large")?;
+            // One copy, including every label lock and all possible
+            // hidden row addresses for any given direct lookup query.
+            if release_nodes + 2 * bits as u128 + (1 << lookup::BITS) > original_nodes {
+                return Ok(None);
+            }
+            (Inner::Direct(bits), release_nodes, packet)
+        } else {
+            let nodes = population(&baseline)? + release_nodes;
+            if nodes > original_nodes {
+                return Ok(None);
+            }
+            let mut packet = 0usize;
+            for i in baseline.iter().flatten() {
+                let p = Profile::new(i.method)?;
+                let add = 32 * openings(&p) * i.slots.len();
+                packet = packet.checked_add(add).context("packet too large")?;
+            }
+            (Inner::Chains(baseline), nodes, packet)
+        };
         let pages = packet.div_ceil(PAGE);
         // One existing fee coin, one 32-byte secret, a 35-byte P2WSH
         // hashlock and one 43-byte base output per data page.
@@ -123,7 +156,7 @@ impl Budget {
             release_wu,
             release,
         };
-        Ok((result.totals().2 < totals(&result.inner).2).then_some(result))
+        Ok((result.totals().2 < previous).then_some(result))
     }
 
     pub fn totals(&self) -> (usize, usize, usize) {
@@ -308,11 +341,15 @@ impl PadKey {
         for (s, slot) in signers {
             write_slot(s, slot, proof, &mut plain)?;
         }
-        Ok(Pending {
+        Ok(self.encrypt(root, &plain))
+    }
+
+    pub fn encrypt(self, root: &Root, plain: &[u8]) -> Pending {
+        Pending {
             root: *root,
             key: self.0,
-            ciphertext: crypt(root, &self.0, &plain),
-        })
+            ciphertext: crypt(root, &self.0, plain),
+        }
     }
 }
 
@@ -498,6 +535,30 @@ mod tests {
     }
 
     #[test]
+    fn price_direct_dictionary_and_short_final_symbol() -> Result<()> {
+        assert!(Budget::direct(1)?.is_none());
+        for (n, wu, vb) in [
+            (268, 15_776, 3_944),
+            (3216, 74_190, 18_548),
+            (65_104, 1_301_696, 325_424),
+            (80_000, 1_596_733, 399_184),
+            (81_920, 1_635_368, 408_842),
+        ] {
+            let b = Budget::direct(n)?.unwrap();
+            let Inner::Direct(bits) = b.inner else {
+                panic!("direct layout")
+            };
+            assert_eq!(bits, n * 8);
+            assert_eq!(b.packet, 32 * bits.div_ceil(lookup::BITS));
+            assert!(b.nodes + 2 * bits as u128 + (1 << lookup::BITS) <= b.original_nodes);
+            assert_eq!(b.totals(), (b.packet.div_ceil(PAGE) + 2, wu, vb));
+            assert!(vb < 25 * n);
+        }
+        assert_eq!(lookup::public_bytes(640000, 1)?, 14_956_508_416);
+        Ok(())
+    }
+
+    #[test]
     fn price_includes_all_publication_stages_and_chain_nodes() -> Result<()> {
         assert!(Budget::candidate(268)?.is_none());
         for n in [3217, 65104, 80000] {
@@ -506,7 +567,10 @@ mod tests {
             assert!(vb < 25 * n);
             assert_eq!(txs, b.carriers.len() + 2);
             assert!(b.nodes <= b.original_nodes);
-            assert_eq!(b.nodes, population(&b.inner)? + nodes(&b.release) + 2);
+            let Inner::Chains(inner) = &b.inner else {
+                panic!("expected Winternitz slots")
+            };
+            assert_eq!(b.nodes, population(inner)? + nodes(&b.release) + 2);
             assert_eq!(b.carriers.len(), b.packet.div_ceil(PAGE));
             let weights = b
                 .carriers
