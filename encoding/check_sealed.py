@@ -3,7 +3,7 @@ from collections import Counter
 from math import comb, factorial, prod
 
 STANDARD = 400_000
-BITS = 13
+WIDTHS = (14, 13, 13)
 
 
 def size(n):
@@ -96,8 +96,68 @@ def inline_bound():
     print(f'Inline chain sum below {float(total):.8f} at 25 vB/B')
 
 
+def reference_vector():
+    """Five-byte cross-language test. All keys here are public test data."""
+    from hashlib import sha256, sha512
+
+    domain = b"pq-research/sealed-direct/v3"
+    ctx = bytes(range(32))
+    proof = bytes.fromhex("ac73919a75")
+    tape = bytearray()
+    labels = bytearray()
+
+    def selected(i):
+        return (proof[i // 8] >> (7 - i % 8)) & 1
+
+    def key(i, bit):
+        raw = sha256(b"pq-research/lookup-fixture" + bytes([i, bit])).digest()
+        return int.from_bytes(raw, 'big')
+
+    def word(x):
+        return x.to_bytes(32, 'big')
+
+    def make(i, width, root):
+        pos = i.to_bytes(8, 'big')
+        if width == 1:
+            for bit in range(2):
+                query = domain + b"/label" + ctx + pos + bytes([bit]) + bytes(8) + word(key(i, bit))
+                label = sha512(query).digest()[:32]
+                tape.extend(sha256(label).digest())
+                if selected(i) == bit:
+                    labels.extend(label)
+            return [key(i, 0), key(i, 1)]
+        mid = width // 2
+        left = make(i, mid, False)
+        right = make(i + mid, width - mid, False)
+        tags = bytearray()
+        tokens = []
+        for a in left:
+            for b in right:
+                t = a ^ b
+                tokens.append(t)
+                pad = sha512(domain + b"/row" + ctx + pos + bytes([width]) + word(t)).digest()
+                tape.extend(word(a ^ int.from_bytes(pad[:32], 'big')))
+                if root:
+                    tags.append(pad[32])
+        tape.extend(tags)
+        return tokens
+
+    packet = bytearray()
+    for i, width in [(0, 14), (14, 13), (27, 13)]:
+        keys = make(i, width, True)
+        index = int.from_bytes(proof, 'big') >> (40 - i - width) & ((1 << width) - 1)
+        packet.extend(word(keys[index]))
+    assert (len(tape), len(packet), len(labels)) == (1_110_528, 96, 1280)
+    return tuple(sha256(data).hexdigest() for data in (tape, packet, labels))
+
+
 def main():
     inline_bound()
+    assert reference_vector() == (
+        "ab46170f170e6679deaba9fccccc7593ceda656184feb1ecf008ef2356259378",
+        "eaa5c5f449ebebd77ef6e2c6dbb25b2e12963cb88cbe6605c195a494c8755122",
+        "d31fb005b9ee44446b7abf11f30c5dd506248ab80e329e79faaa1da7c098298c",
+    )
     payload = 80_000
     full, last = divmod(payload, 268)
     assert (full, last) == (298, 136)
@@ -109,20 +169,19 @@ def main():
     mirror = 317 * 382 * 101 + 192 * 79
     compact = price(32 * (full * 308 + 177))
     assert compact == (10, 2_979_442, 744_862)
-    full, last = divmod(payload * 8, BITS)
-    slots = full + bool(last)
+    full, last = divmod(payload * 8, sum(WIDTHS))
+    assert last == 0
+    slots = full * len(WIDTHS)
     direct = price(32 * slots)
-    assert direct == (6, 1_601_814, 400_455)
-    table, pairs = dictionary(BITS)
-    short_table, short_pairs = dictionary(last)
-    public = full * (table + (1 << BITS)) + short_table + (1 << last)
-    assert public == 13_746_628_864
+    assert direct == (6, 1_562_194, 390_550)
+    public = full * sum(dictionary(w)[0] + (1 << w) for w in WIDTHS)
+    assert public == 17_768_448_000
     for name, (tx, wu, vb) in [('sealed', compact), ('sealed-direct', direct)]:
         assert vb < 25 * payload
         print(f'{name}   {tx} tx   {wu:,} WU   {vb:,} vB   {vb/payload:.5f} vB/B')
     labels = 2 * payload * 8
-    targets = nodes + labels + (1 << BITS)
-    aliases = comb(nodes + 2 * labels, 2) + full * pairs + short_pairs
+    targets = nodes + labels + (1 << max(WIDTHS))
+    aliases = comb(nodes + 2 * labels, 2) + full * sum(dictionary(w)[1] for w in WIDTHS)
     q = 2**100 + 9790
     numerator = 16 * q**2 * targets + aliases
     assert numerator < 16 * q**2 * mirror + comb(mirror, 2)

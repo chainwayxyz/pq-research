@@ -5,7 +5,7 @@ use crate::{
     Key, Pair, random_key,
     sealed::{
         Root,
-        lookup::{BITS, Master, recover, table_len},
+        lookup::{BITS, GROUP, Master, count, positions, public_bytes, recover, table_len},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -14,8 +14,8 @@ use std::{fs, path::Path};
 use tempfile::TempDir;
 
 // Align each block to a byte boundary and keep a worker under 40 MB of tape.
-const SYMBOLS: usize = 128;
-const BLOCK: usize = SYMBOLS * BITS;
+const BLOCK: usize = 32 * GROUP;
+const SYMBOLS: usize = 32 * 3;
 
 pub(super) struct Book {
     bits: usize,
@@ -30,9 +30,10 @@ pub(super) fn setup(bits: usize) -> Result<Setup> {
     let master = Master::new(bits);
     let starts: Vec<_> = (0..bits).step_by(BLOCK).collect();
     let hashes = ordered_map(&starts, |&start| {
-        let mut tape = Vec::with_capacity(SYMBOLS * table_len(BITS));
-        for pos in (start..bits.min(start + BLOCK)).step_by(BITS) {
-            master.table(&ctx, pos, BITS.min(bits - pos), &mut tape)?;
+        let width = BLOCK.min(bits - start);
+        let mut tape = Vec::with_capacity(usize::try_from(public_bytes(width, 1)?)?);
+        for (pos, n) in positions(width) {
+            master.table(&ctx, start + pos, n, &mut tape)?;
         }
         fs::write(dir.path().join(start.to_string()), &tape)?;
         Ok(Sha512::digest(&tape).into())
@@ -57,10 +58,10 @@ pub(super) fn setup(bits: usize) -> Result<Setup> {
 impl Book {
     fn root(&self) -> Root {
         let mut h = Sha512::new();
-        h.update(b"pq-research/sealed-direct/v2/manifest");
+        h.update(b"pq-research/sealed-direct/v3/manifest");
         h.update(self.ctx);
         h.update((self.bits as u64).to_be_bytes());
-        h.update([BITS as u8]);
+        h.update([GROUP as u8, BITS as u8]);
         h.update((SYMBOLS as u64).to_be_bytes());
         h.update(self.hashes.as_flattened());
         h.finalize().into()
@@ -83,7 +84,7 @@ impl Book {
     ) -> Result<(Vec<u8>, usize, usize, Key)> {
         let (tokens, rest) = plain.as_chunks::<32>();
         ensure!(
-            rest.is_empty() && tokens.len() == self.bits.div_ceil(BITS),
+            rest.is_empty() && tokens.len() == count(self.bits),
             "incorrect direct packet length"
         );
         let groups: Vec<_> = tokens.chunks(SYMBOLS).enumerate().collect();
@@ -96,16 +97,19 @@ impl Book {
             let mut tape = block.as_slice();
             let mut data = vec![0; BLOCK.min(self.bits - index * BLOCK) / 8];
             let mut active = Vec::with_capacity(data.len() * 8);
-            for (i, token) in chunk.iter().enumerate() {
-                let start = index * BLOCK + i * BITS;
-                let n = BITS.min(self.bits - start);
+            ensure!(
+                chunk.len() == count(data.len() * 8),
+                "incorrect direct block length"
+            );
+            for ((offset, n), token) in positions(data.len() * 8).zip(chunk) {
+                let start = index * BLOCK + offset;
                 let (table, next) = tape
                     .split_at_checked(table_len(n))
                     .context("truncated direct dictionary")?;
                 tape = next;
                 let (v, labels) = recover(&self.ctx, start, n, table, token)?;
                 for j in 0..n {
-                    let bit = i * BITS + j;
+                    let bit = offset + j;
                     data[bit / 8] |= ((v >> (n - j - 1)) as u8 & 1) << (7 - bit % 8);
                 }
                 active.extend(labels);

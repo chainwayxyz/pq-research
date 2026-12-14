@@ -1,6 +1,13 @@
 # Efficient Bitcoin encoding for Garbled STARK verifiers
 
-For 80,000 proof bytes the opt-in [direct lookup](sealed-direct.md) budgets **5.00569 vB/B** and the [staged Winternitz method](sealed.md) budgets **9.310775 vB/B**. Both publish the encrypted openings first. Bitcoin checks a strict Winternitz release and the evaluator checks each proof opening offchain. Use the single-stage layouts below when Script must enforce every proof opening.
+For 80,000 proof bytes the opt-in [direct lookup](sealed-direct.md) budgets **4.881875 vB/B** and the [staged Winternitz method](sealed.md) budgets **9.310775 vB/B**. Both publish the encrypted openings first. Bitcoin checks a strict Winternitz release and the evaluator checks each proof opening offchain. Use the single-stage layouts below when Script must enforce every proof opening.
+
+| Staged publication for 80,000 proof bytes | Standard transactions | Upper vB | vB/B | Public converter B |
+|---|---:|---:|---:|---:|
+| `sealed-direct` | 6 | **390,550** | **4.881875** | 17,768,448,000 |
+| `sealed` | 10 | 744,862 | 9.310775 | 17,894,078,496 |
+
+Both rows include the proof-dependent commitment, every carrier and the full 512-bit release across eight P2WSH inputs. They assume honest one-time signing, a pre-agreed setup and availability of the prior ciphertext. A release by itself does not enforce a valid packet. The [direct component comparison](sealed-direct.md#one-time-component-argument) and [chain comparison](chain-security.md) have different scopes. Neither is an end-to-end bridge security proof. Recompute the budgets with `python3 encoding/check_sealed.py`.
 
 Under the existing inline rules, [any histogram with these full-width checks costs over 25 vB/B](compact.md#why-changing-the-inline-histogram-cannot-reach-25-vbb) in the worst case, even without selectors or transaction framing.
 

@@ -152,8 +152,7 @@ impl Budget {
         let release_nodes = release.iter().map(nodes).sum::<u128>() + 2;
         let (inner, nodes, packet) = if direct {
             let bits = bytes * 8;
-            let packet = bits
-                .div_ceil(lookup::BITS)
+            let packet = lookup::count(bits)
                 .checked_mul(32)
                 .context("packet too large")?;
             // One copy, including every label lock and all possible
@@ -645,30 +644,27 @@ mod tests {
     fn price_direct_dictionary_and_short_final_symbol() -> Result<()> {
         assert!(Budget::direct(1)?.is_none());
         for (n, wu, vb) in [
-            (268, 15_776, 3_944),
-            (3216, 74_190, 18_548),
-            (65_104, 1_301_696, 325_424),
-            (80_000, 1_596_733, 399_184),
-            (81_920, 1_635_368, 408_842),
+            (268, 20_727, 5_183),
+            (3216, 77_662, 19_417),
+            (65_104, 1_274_558, 318_641),
+            (80_000, 1_562_194, 390_550),
+            (81_920, 1_599_271, 399_819),
         ] {
             let b = Budget::direct(n)?.unwrap();
             let Inner::Direct(bits) = b.inner else {
                 panic!("direct layout")
             };
             assert_eq!(bits, n * 8);
-            assert_eq!(b.packet, 32 * bits.div_ceil(lookup::BITS));
+            assert_eq!(b.packet, 32 * lookup::count(bits));
             assert!(b.nodes + 2 * bits as u128 + (1 << lookup::BITS) <= b.original_nodes);
-            assert_eq!(
-                b.totals(),
-                (b.packet.div_ceil(PAGE) + 2, wu + 5081, vb + 1271)
-            );
+            assert_eq!(b.totals(), (b.packet.div_ceil(PAGE) + 2, wu, vb));
             assert_eq!(
                 Budget::taproot(n, true)?.unwrap().totals(),
-                (b.packet.div_ceil(PAGE) + 2, wu, vb)
+                (b.packet.div_ceil(PAGE) + 2, wu - 5081, vb - 1271)
             );
             assert!(vb < 25 * n);
         }
-        assert_eq!(lookup::public_bytes(640000, 1)?, 13_746_628_864);
+        assert_eq!(lookup::public_bytes(640000, 1)?, 17_768_448_000);
         Ok(())
     }
 

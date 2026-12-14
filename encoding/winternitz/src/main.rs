@@ -151,7 +151,7 @@ fn print_sealed(n: usize, b: &Budget, details: bool, copies: u128) -> Result<()>
                 let size = lookup::public_bytes(*bits, copies)?;
                 println!(
                     "{} direct symbols of up to {} bits, {} release nodes, {} label locks in total, {} mirrored nodes",
-                    bits.div_ceil(lookup::BITS),
+                    lookup::count(*bits),
                     lookup::BITS,
                     b.nodes,
                     2 * (*bits as u128) * copies,

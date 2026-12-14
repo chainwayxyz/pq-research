@@ -1,4 +1,4 @@
-//! One 32-byte, one-use opening for up to 13 bits. Each internal row
+//! One 32-byte, one-use opening for up to 14 bits. Each internal row
 //! reveals the left child key. XOR with the parent recovers the right.
 //! Only the root has lookup tags. Matching tags are hints, never proof.
 use crate::{Key, Pair, hash, xor};
@@ -6,8 +6,31 @@ use anyhow::{Context, Result, ensure};
 use rand::{RngCore, rngs::OsRng};
 use sha2::{Digest, Sha512};
 
-const DOMAIN: &[u8] = b"pq-research/sealed-direct/v2";
-pub const BITS: usize = 13;
+const DOMAIN: &[u8] = b"pq-research/sealed-direct/v3";
+pub const BITS: usize = 14;
+pub(crate) const GROUP: usize = 40;
+
+/// Three independent 32-byte openings cover exactly five proof bytes.
+/// For a short group use the fewest openings that fit and balance their
+/// widths. This minimizes table size without padding the last symbol.
+pub fn count(bits: usize) -> usize {
+    (bits / GROUP) * 3 + (bits % GROUP).div_ceil(BITS)
+}
+
+pub(crate) fn positions(bits: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..bits).step_by(GROUP).flat_map(move |base| {
+        let length = GROUP.min(bits - base);
+        let n = length.div_ceil(BITS);
+        let mut at = base;
+        (0..n).map(move |i| {
+            let start = at;
+            let width = length / n + usize::from(i < length % n);
+            at += width;
+            (start, width)
+        })
+    })
+}
+
 // One byte narrows the candidates by a factor of 256 on average.
 // A match only saves lookup work. Each candidate must pass every lock.
 const TAG: usize = 1;
@@ -28,13 +51,12 @@ pub(crate) const fn table_len(bits: usize) -> usize {
 /// independent domain-separated labels and two new 32-byte locks per bit.
 pub fn public_bytes(bits: usize, copies: u128) -> Result<u128> {
     ensure!(bits > 0 && copies > 0, "empty direct setup");
-    let tail = bits % BITS;
-    let first = (bits / BITS) as u128 * table_len(BITS) as u128
-        + if tail == 0 {
-            0
-        } else {
-            table_len(tail) as u128
-        };
+    let group = |n| {
+        positions(n)
+            .map(|(_, width)| table_len(width) as u128)
+            .sum::<u128>()
+    };
+    let first = (bits / GROUP) as u128 * group(GROUP) + group(bits % GROUP);
     (copies - 1)
         .checked_mul(64 * bits as u128)
         .and_then(|more| more.checked_add(first))
@@ -99,11 +121,12 @@ impl Master {
             proof.len().checked_mul(8) == Some(self.0.len()),
             "incorrect direct proof length"
         );
-        let mut packet = Vec::with_capacity(32 * self.0.len().div_ceil(BITS));
-        for (i, keys) in self.0.chunks(BITS).enumerate() {
+        let mut packet = Vec::with_capacity(32 * count(self.0.len()));
+        for (start, width) in positions(self.0.len()) {
+            let keys = &self.0[start..start + width];
             let mut root = [0; 32];
             for (j, pair) in keys.iter().enumerate() {
-                let pos = i * BITS + j;
+                let pos = start + j;
                 let choice = (proof[pos / 8] >> (7 - pos % 8)) & 1;
                 root = xor(root, pair[choice as usize]);
             }
@@ -273,24 +296,106 @@ mod tests {
     #[test]
     fn direct_uses_one_master_across_a_non_byte_boundary() -> Result<()> {
         let ctx = [4; 32];
-        let master = Master::new(16);
+        let proof = [0xac, 0x73, 0x91, 0x9a, 0x75, 0x05];
+        let bits = proof.len() * 8;
+        let master = Master::new(bits);
         let mut tape = vec![];
-        master.table(&ctx, 0, BITS, &mut tape)?;
-        master.table(&ctx, BITS, 3, &mut tape)?;
-        let packet = master.sign(&[0xac, 0x73])?;
-        assert_eq!(packet.len(), 64);
-        let (a, b) = tape.split_at(table_len(BITS));
+        for (pos, width) in positions(bits) {
+            master.table(&ctx, pos, width, &mut tape)?;
+        }
+        let packet = master.sign(&proof)?;
         assert_eq!(
-            recover(&ctx, 0, BITS, a, packet[..32].try_into()?)?.0,
-            0xac73 >> 3
+            positions(bits).collect::<Vec<_>>(),
+            [(0, 14), (14, 13), (27, 13), (40, 8)]
         );
-        assert_eq!(recover(&ctx, BITS, 3, b, packet[32..].try_into()?)?.0, 3);
-        assert!(recover(&ctx, 0, BITS, a, packet[32..].try_into()?).is_err());
-        let mut corrupted = a.to_vec();
+        assert_eq!(packet.len(), 4 * 32);
+        let mut out = vec![];
+        let mut rest = tape.as_slice();
+        for ((pos, width), token) in positions(bits).zip(packet.as_chunks::<32>().0) {
+            let (t, next) = rest.split_at(table_len(width));
+            rest = next;
+            let (rank, labels) = recover(&ctx, pos, width, t, token)?;
+            assert_eq!(labels.len(), width);
+            for j in (0..width).rev() {
+                out.push((rank >> j) & 1);
+            }
+        }
+        assert!(rest.is_empty());
+        for (i, v) in out.into_iter().enumerate() {
+            assert_eq!(v, (proof[i / 8] >> (7 - i % 8)) as usize & 1);
+        }
+        let first = &tape[..table_len(BITS)];
+        assert!(recover(&ctx, 0, BITS, first, packet[32..64].try_into()?).is_err());
+        let mut corrupted = first.to_vec();
         corrupted[32] ^= 1;
         assert!(recover(&ctx, 0, BITS, &corrupted, packet[..32].try_into()?).is_err());
-        assert_eq!(public_bytes(16, 1)?, tape.len() as u128);
-        assert_eq!(public_bytes(16, 2)?, tape.len() as u128 + 64 * 16);
+        assert_eq!(public_bytes(bits, 1)?, tape.len() as u128);
+        assert_eq!(
+            public_bytes(bits, 2)?,
+            tape.len() as u128 + 64 * bits as u128
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn match_the_independent_python_reference() -> Result<()> {
+        let ctx = std::array::from_fn(|i| i as u8);
+        let proof = [0xac, 0x73, 0x91, 0x9a, 0x75];
+        let master = Master(
+            (0..40)
+                .map(|i| {
+                    [0u8, 1].map(|choice| hash(&[b"pq-research/lookup-fixture", &[i, choice]]))
+                })
+                .collect(),
+        );
+        let mut tape = vec![];
+        for (i, width) in positions(40) {
+            master.table(&ctx, i, width, &mut tape)?;
+        }
+        let packet = master.sign(&proof)?;
+        let mut labels = vec![];
+        let mut body = tape.as_slice();
+        for ((i, width), token) in positions(40).zip(packet.as_chunks::<32>().0) {
+            let (table, rest) = body.split_at(table_len(width));
+            labels.extend(recover(&ctx, i, width, table, token)?.1);
+            body = rest;
+        }
+        assert_eq!(
+            hex::encode(hash(&[&tape])),
+            "ab46170f170e6679deaba9fccccc7593ceda656184feb1ecf008ef2356259378"
+        );
+        assert_eq!(
+            hex::encode(hash(&[&packet])),
+            "eaa5c5f449ebebd77ef6e2c6dbb25b2e12963cb88cbe6605c195a494c8755122"
+        );
+        assert_eq!(
+            hex::encode(hash(&[labels.as_flattened()])),
+            "d31fb005b9ee44446b7abf11f30c5dd506248ab80e329e79faaa1da7c098298c"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn group_lengths_cover_every_tail_without_padding() -> Result<()> {
+        let expected: &[&[usize]] = &[&[], &[8], &[8, 8], &[12, 12], &[11, 11, 10]];
+        for (bytes, &tail) in expected.iter().enumerate() {
+            let widths: Vec<_> = positions(bytes * 8).map(|(_, w)| w).collect();
+            assert_eq!(widths, tail);
+        }
+        for bits in 1..=2048 {
+            let mut end = 0;
+            let mut cost = 0;
+            let mut n = 0;
+            for (start, width) in positions(bits) {
+                assert_eq!(start, end);
+                assert!((1..=BITS).contains(&width));
+                end += width;
+                n += 1;
+                cost += table_len(width);
+            }
+            assert_eq!((end, n), (bits, count(bits)));
+            assert_eq!(cost as u128, public_bytes(bits, 1)?);
+        }
         Ok(())
     }
 }

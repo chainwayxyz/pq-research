@@ -4,7 +4,7 @@
 
 The staged method budgets **744,862 vB, or 9.310775 vB/B**, for 80,000 proof bytes. This includes all ten post-setup transactions. The denominator is always the uncompressed proof length, independent of the contents.
 
-The [direct lookup variant](sealed-direct.md) replaces the inner placements with 13-bit one-time symbols. It uses the same carrier and release flow.
+The [direct lookup variant](sealed-direct.md) replaces the inner placements with groups of 14, 13 and 13 one-time bits. It uses the same carrier and release flow.
 
 ## Order of operations
 
