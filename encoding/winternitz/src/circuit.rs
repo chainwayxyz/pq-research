@@ -1,7 +1,7 @@
 //! Boolean rank decoder shared by the garbler and evaluator. Wires are little-endian.
 use crate::{
     codec::{Method, OFFSETS, Profile, choose, mixed_counts},
-    variable::{EXTRA, LIMIT, MOBILE, PRECISION, STAGES},
+    variable::{self, Stage},
 };
 use num_bigint::BigUint as Big;
 use num_integer::Integer;
@@ -144,16 +144,45 @@ impl Circuit {
     // Many wide, public tables share one address. Decode the low bits to
     // one-hot wires once. A byte of a truth table selects an XOR of eight
     // mutually exclusive wires, so only the high bits need multiplexers.
-    fn wide_lut(&mut self, sel: &[Wire], tables: &[Big]) -> Word {
-        let low = (sel.len() + 5) / 2;
+    fn wide_lut(&mut self, sel: &[Wire], tables: &[Big], bound: Option<usize>) -> Word {
+        // For bounded addresses, trading one-hot width against the number
+        // of remaining multiplexers need only consider reachable blocks.
+        let low = if let Some(n) = bound {
+            let width = tables.iter().filter(|v| !v.is_zero()).count();
+            (3..=sel.len())
+                .min_by_key(|&l| (1usize << l) + (n.div_ceil(1 << l) - 1) * width)
+                .unwrap()
+        } else {
+            (sel.len() + 5) / 2
+        };
+        let indicators = self.one_hot(&sel[..low], bound.is_some());
+        let blocks = bound.unwrap_or(1 << sel.len()).div_ceil(indicators.len());
+        self.select_blocks(&indicators, &sel[low..], blocks, tables)
+    }
+    fn one_hot(&mut self, sel: &[Wire], compact: bool) -> Word {
         let mut indicators = vec![1];
-        for &bit in &sel[..low] {
-            for i in 0..indicators.len() {
-                let high = self.and(indicators[i], bit);
+        for &bit in sel {
+            let n = indicators.len();
+            for i in 0..n {
+                let high = if compact && i + 1 == n {
+                    // The high indicators partition the addresses with bit set.
+                    indicators[n..].iter().fold(bit, |w, &b| self.xor(w, b))
+                } else {
+                    self.and(indicators[i], bit)
+                };
                 indicators[i] = self.xor(indicators[i], high);
                 indicators.push(high);
             }
         }
+        indicators
+    }
+    fn select_blocks(
+        &mut self,
+        indicators: &[Wire],
+        high: &[Wire],
+        blocks: usize,
+        tables: &[Big],
+    ) -> Word {
         fn subset(c: &mut Circuit, cache: &mut [Wire; 256], inputs: &[Wire], mask: usize) -> Wire {
             if mask == 0 {
                 return 0;
@@ -169,7 +198,7 @@ impl Circuit {
         tables
             .iter()
             .map(|t| {
-                let mut parts = vec![0; 1 << (sel.len() - low)];
+                let mut parts = vec![0; blocks];
                 for (i, b) in t.to_bytes_le().into_iter().enumerate() {
                     if b == 0 {
                         continue;
@@ -178,11 +207,15 @@ impl Circuit {
                     let term = subset(self, &mut cache[k], &indicators[k * 8..], b as usize);
                     parts[i / stride] = self.xor(parts[i / stride], term);
                 }
-                for &bit in &sel[low..] {
+                for &bit in high {
                     for i in 0..parts.len() / 2 {
                         parts[i] = self.mux(bit, parts[2 * i + 1], parts[2 * i]);
                     }
-                    parts.truncate(parts.len() / 2);
+                    if !parts.len().is_multiple_of(2) {
+                        let last = parts.len() - 1;
+                        parts[last / 2] = parts[last];
+                    }
+                    parts.truncate(parts.len().div_ceil(2));
                 }
                 parts[0]
             })
@@ -190,7 +223,7 @@ impl Circuit {
     }
     // Merge sorted runs of (digit, complemented physical index), carrying each
     // occurrence’s position in the pool left after removing smaller digits.
-    fn sorted_positions(&mut self, rows: &[Word]) -> (Vec<Word>, Vec<Word>) {
+    fn sorted_positions(&mut self, rows: &[Word], compact: bool) -> (Vec<Word>, Vec<Word>) {
         let levels = bitlen(rows.len() - 1);
         let mut keys: Vec<_> = rows
             .iter()
@@ -211,6 +244,15 @@ impl Circuit {
                 }
                 if n <= half {
                     continue;
+                }
+                if compact {
+                    // Each run is already in the required tie order. Prefer the
+                    // right run on ties (its physical indices are larger), then
+                    // the public rank in the run. Only the side bit is needed
+                    // after the merge, for the pool-position correction below.
+                    for (i, key) in keys[lo..lo + n].iter_mut().enumerate() {
+                        key[..levels].copy_from_slice(&word(i ^ half, levels));
+                    }
                 }
                 for (a, b) in merge_gates(n, size) {
                     let (i, j) = (a + lo, b + lo);
@@ -242,7 +284,7 @@ impl Circuit {
         (keys, pos)
     }
     fn constant_rank(&mut self, rows: &[Word], p: &Profile) -> Word {
-        let (_, pos) = self.sorted_positions(rows);
+        let (_, pos) = self.sorted_positions(rows, p.method.compact_decoder());
         let mut end = p.n - p.counts[p.last()];
         let mut acc = vec![];
         let mut span = Big::one();
@@ -278,28 +320,49 @@ impl Circuit {
         self.add(x, &inv, 1).1 ^ 1
     }
 
-    // The sorted digit boundary is displaced from its nominal position by
-    // f[d] in 0..=3. Check both sides, then encode the three unary comparisons.
+    // Bound each sorted boundary, then convert the unary excess to binary.
+    // In a unary vector, bit j toggles at every multiple of 2^j.
     fn crossings(&mut self, keys: &[Word], p: &Profile) -> (Vec<Word>, Wire) {
         let levels = bitlen(p.n - 1);
         // The upper tail must consist entirely of the reserved omission digit.
         let mut valid = self.less(&keys[p.n - 1][levels..], &word(p.last() + 1, p.width()));
-        let mut f = vec![word(0, 2)];
+        let code = variable::code(p.method);
+        let bits = bitlen(code.limit);
+        let mut f = vec![word(0, bits)];
         let mut end = 0;
-        for (d, s) in STAGES.iter().enumerate() {
+        for (d, s) in code.stages.iter().enumerate() {
             end += s.count;
             let upper = word(d + 1, p.width());
             let mut le = |k: usize| self.less(&keys[k][levels..], &upper);
-            let before = le(end - 1);
-            if d == MOBILE {
+            let before = if end == 0 { 1 } else { le(end - 1) };
+            if d + 1 == p.last() {
                 let after = le(end);
                 valid = self.and(valid, before);
                 valid = self.and(valid, after ^ 1);
-                f.push(word(0, 2));
+                f.push(word(0, bits));
                 continue;
             }
+            if p.method.compact() {
+                let unary: Word = (end..end + code.limit).map(&mut le).collect();
+                let after = le(end + code.limit);
+                valid = self.and(valid, before);
+                valid = self.and(valid, after ^ 1);
+                f.push(
+                    (0..bits)
+                        .map(|j| {
+                            unary
+                                .iter()
+                                .skip((1 << j) - 1)
+                                .step_by(1 << j)
+                                .fold(0, |b, &v| self.xor(b, v))
+                        })
+                        .collect(),
+                );
+                continue;
+            }
+            // Keep the original gate numbering for existing sealed tapes.
             let [a, b, c] = [end, end + 1, end + 2].map(&mut le);
-            let after = le(end + LIMIT);
+            let after = le(end + code.limit);
             valid = self.and(valid, before);
             valid = self.and(valid, after ^ 1);
             let ac = self.xor(a, c);
@@ -310,36 +373,81 @@ impl Circuit {
 
     // Combinadic rank of the positions occupied by one digit. Sorted equal
     // digits have decreasing physical indices, so read from their right edge.
-    fn subset(&mut self, pos: &[Word], d: usize, incoming: &[Wire], next: &[Wire]) -> Word {
-        let s = &STAGES[d];
+    fn subset(
+        &mut self,
+        pos: &[Word],
+        s: &Stage,
+        incoming: &[Wire],
+        next: &[Wire],
+        compact: bool,
+    ) -> Word {
+        let bits = incoming.len();
+        let mask = (1 << bits) - 1;
         let end = pos.len() - s.pool + s.count;
-        let width = choose(s.pool, s.count + LIMIT).bits() as usize;
+        let width = choose(s.pool, s.count + s.limit).bits() as usize;
         let mut local = vec![0; width];
         let flags = bitmaps(
-            (0..16).map(|i: usize| {
-                let count = (s.count + (i >> 2)).saturating_sub(i & LIMIT);
+            (0..1 << (2 * bits)).map(|i: usize| {
+                let count = (s.count + (i >> bits)).saturating_sub(i & mask);
                 Big::from((1 << count) - 1usize)
             }),
-            s.count + LIMIT,
+            s.count + s.limit,
         );
         let used = self.lut(&[incoming, next].concat(), &flags);
         let w = bitlen(s.pool - 1);
+        let size = used.len();
+        let mut rotated = vec![];
+        if compact {
+            // Shift the entire candidate window once. For a used term i,
+            // 0 <= count + next - 1 - i < size, so wraparound only
+            // affects terms that are masked out below.
+            let base = end - s.count;
+            rotated = pos[base..base + size].to_vec();
+            for (j, &bit) in next.iter().enumerate() {
+                let prev = rotated;
+                rotated = (0..size)
+                    .map(|i| {
+                        let other = (i + (1 << j)) % size;
+                        (0..w)
+                            .map(|k| self.mux(bit, prev[other][k], prev[i][k]))
+                            .collect()
+                    })
+                    .collect();
+            }
+        }
         for (i, &keep) in used.iter().enumerate() {
             let selected: Word = (0..w)
                 .map(|bit| {
-                    let x = [0, 1, 2, 3]
-                        .map(|k| (end + k).checked_sub(i + 1).map_or(0, |j| pos[j][bit]));
-                    let a = self.mux(next[0], x[1], x[0]);
-                    let b = self.mux(next[0], x[3], x[2]);
-                    let v = self.mux(next[1], b, a);
-                    self.and(keep, v)
+                    if compact {
+                        return self.and(keep, rotated[(size + s.count - 1 - i) % size][bit]);
+                    }
+                    let mut choices: Word = (0..1 << bits)
+                        .map(|k| {
+                            if k > s.limit {
+                                0
+                            } else {
+                                (end + k).checked_sub(i + 1).map_or(0, |j| pos[j][bit])
+                            }
+                        })
+                        .collect();
+                    for &control in next {
+                        for j in 0..choices.len() / 2 {
+                            choices[j] = self.mux(control, choices[2 * j + 1], choices[2 * j]);
+                        }
+                        choices.truncate(choices.len() / 2);
+                    }
+                    self.and(keep, choices[0])
                 })
                 .collect();
             let term = if i == 0 {
                 resize(&selected, width)
             } else {
-                let t = bitmaps((0..1 << w).map(|x| choose(x, i + 1)), width);
-                self.wide_lut(&selected, &t)
+                let bound = compact.then_some(s.pool);
+                let t = bitmaps(
+                    (0..bound.unwrap_or(1 << w)).map(|x| choose(x, i + 1)),
+                    width,
+                );
+                self.wide_lut(&selected, &t, bound)
             };
             local = self.add(&local, &term, 0).0;
         }
@@ -347,51 +455,97 @@ impl Circuit {
     }
 
     fn variable_rank(&mut self, rows: &[Word], p: &Profile) -> (Word, Wire) {
-        let (keys, pos) = self.sorted_positions(rows);
+        let (keys, pos) = self.sorted_positions(rows, p.method.compact());
         let (f, mut valid) = self.crossings(&keys, p);
         let mut result = vec![];
-        let mut carry = word(0, PRECISION);
-        let mut left = word(0, bitlen(EXTRA));
-        for (d, s) in STAGES.iter().enumerate().rev() {
+        let code = variable::code(p.method);
+        let mut carry = word(0, code.precision);
+        let mut left = word(0, bitlen(code.extra));
+        for (d, s) in code.stages.iter().enumerate().rev() {
             let (incoming, next) = (&f[d], &f[d + 1]);
             let (sum, overflow) = self.add(&left, &resize(next, left.len()), 0);
             valid = self.and(valid, overflow ^ 1);
             left = sum;
-            let local = self.subset(&pos, d, incoming, next);
+            let local = self.subset(&pos, s, incoming, next, p.method.compact());
             // Address the same integer tables as the clear decoder. Zero
             // capacity or zero radix denotes an excluded state or transition.
-            let state = [&left[..], incoming].concat();
+            let qbits = bitlen(s.span - 1);
+            let relative = if p.method.compact() {
+                // The retained interval never wraps. A value below the
+                // start underflows into the high bits and is rejected too.
+                let (q, _) = self.add(&left, &word(s.start.wrapping_neg(), left.len()), 0);
+                for &high in &q[qbits..] {
+                    valid = self.and(valid, high ^ 1);
+                }
+                q[..qbits].to_vec()
+            } else {
+                left.clone()
+            };
+            let state = [&relative[..], incoming].concat();
             let address = [&state[..], next].concat();
-            let width = local.len() + PRECISION + 1;
+            let width = local.len() + code.precision + 1;
             let cap = bitmaps(
                 (0..1 << state.len()).map(|x: usize| {
-                    let q = x & ((1 << left.len()) - 1);
-                    Big::from(if q <= EXTRA {
-                        s.capacity(x >> left.len(), q)
+                    let q = s.start + (x & ((1 << qbits) - 1));
+                    Big::from(if q <= code.extra {
+                        s.capacity(x >> qbits, q)
                     } else {
                         0
                     })
                 }),
                 width - s.shift,
             );
-            let capacity = self.wide_lut(&state, &cap);
+
+            // The compact product uses its small list of possible radices
+            // directly. Only the branch validity bit depends on q.
+            let base_width = if p.method.compact() { 1 } else { local.len() };
             let data = bitmaps(
                 (0..1 << address.len()).map(|x: usize| {
-                    let q = x & ((1 << left.len()) - 1);
-                    let a = x >> left.len();
-                    if q > EXTRA {
+                    let q = s.start + (x & ((1 << qbits) - 1));
+                    let a = x >> qbits;
+                    if q > code.extra {
                         return Big::zero();
                     }
-                    let branch = s.branch(a & LIMIT, q, a >> 2);
-                    (Big::from(branch.offset) << local.len()) | Big::from(branch.radix)
+                    let branch = s.branch(a & ((1 << incoming.len()) - 1), q, a >> incoming.len());
+                    let r = if p.method.compact() {
+                        u128::from(branch.radix != 0)
+                    } else {
+                        branch.radix
+                    };
+                    (Big::from(branch.offset) << base_width) | Big::from(r)
                 }),
-                width + local.len(),
+                width + base_width,
             );
-            let lookup = self.wide_lut(&address, &data);
-            let (radix, offset) = lookup.split_at(local.len());
+            let (capacity, lookup) = if p.method.compact() {
+                // Reuse the same state indicators for both tables. The unary
+                // crossing count can only select blocks 0 through limit.
+                // Decode the incoming count first so the unreachable
+                // prefixes 6 and 7 disappear when unused gates are trimmed.
+                let by_sum = self.one_hot(&[incoming, &relative[..]].concat(), true);
+                let indicators: Word = (0..by_sum.len())
+                    .map(|i| {
+                        let q = i & ((1 << qbits) - 1);
+                        by_sum[(q << incoming.len()) | (i >> qbits)]
+                    })
+                    .collect();
+                (
+                    self.select_blocks(&indicators, &[], 1, &cap),
+                    self.select_blocks(&indicators, next, s.limit + 1, &data),
+                )
+            } else {
+                (
+                    self.wide_lut(&state, &cap, None),
+                    self.wide_lut(&address, &data, None),
+                )
+            };
+            let (radix, offset) = lookup.split_at(base_width);
             let missing = radix.iter().fold(1, |w, &v| self.and(w, v ^ 1));
             valid = self.and(valid, missing ^ 1);
-            let product = self.mul(&carry, radix);
+            let product = if p.method.compact() {
+                self.product(&carry, s, code.stages.get(d + 1), incoming, next)
+            } else {
+                self.mul(&carry, radix)
+            };
             let v = self.add(&resize(&product, width), offset, 0).0;
             let value = self.add(&v, &resize(&local, width), 0).0;
             let fits = self.less(&value[s.shift..], &capacity);
@@ -400,10 +554,10 @@ impl Circuit {
             carry = if d == 0 {
                 value
             } else {
-                resize(&value[s.shift..], PRECISION)
+                resize(&value[s.shift..], code.precision)
             };
         }
-        let total = self.equal_constant(&left, EXTRA);
+        let total = self.equal_constant(&left, code.extra);
         valid = self.and(valid, total);
         result.extend(carry);
         (result, valid)
@@ -412,6 +566,133 @@ impl Circuit {
         v.iter()
             .zip(word(n, v.len()))
             .fold(1, |w, (&a, b)| self.and(w, a ^ b ^ 1))
+    }
+    // Each term selects a public bit vector. Evaluate many XORs of the
+    // same signals by caching the subset sums in groups of five.
+    fn linear_rows(&mut self, terms: &[(Wire, u128)], width: usize) -> Word {
+        let mut result = vec![0; width];
+        for chunk in terms.chunks(5) {
+            let mut sums = [0; 32];
+            for (j, &(signal, _)) in chunk.iter().enumerate() {
+                for k in 0..1 << j {
+                    sums[k + (1 << j)] = self.xor(sums[k], signal);
+                }
+            }
+            for (i, bit) in result.iter_mut().enumerate() {
+                let mask = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0, |m, (j, (_, coefficient))| {
+                        m | (((coefficient >> i) & 1) as usize) << j
+                    });
+                *bit = self.xor(*bit, sums[mask]);
+            }
+        }
+        result
+    }
+
+    // Only the two boundary counts determine the binomial radix R.
+    // Modified Booth recoding only needs magnitudes R and 2R. For a
+    // bit pair (lo, hi) and the preceding high bit p, its signed digit
+    // is lo + p - 2*hi. The final high bit supplies the top correction.
+    fn product(
+        &mut self,
+        carry: &[Wire],
+        s: &Stage,
+        child: Option<&Stage>,
+        incoming: &[Wire],
+        next: &[Wire],
+    ) -> Word {
+        // The terminal carry is zero. At all other stages the child
+        // capacity check already rejects out-of-range carries, so public
+        // per-radix maxima suffice even when the selector is secret.
+        let Some(child) = child else { return vec![] };
+        let select = [incoming, next].concat();
+        let mut radices = vec![];
+        let mut maxima = vec![];
+        let mut flags: Vec<Big> = vec![];
+        for a in 0..=s.limit {
+            for b in 0..=s.limit {
+                let Some((r, max)) = (s.start..s.start + s.span)
+                    .filter_map(|q| {
+                        let r = s.branch(a, q, b).radix;
+                        (r != 0).then(|| (r, child.capacity(b, q - b) - 1))
+                    })
+                    .max()
+                else {
+                    continue;
+                };
+                let i = radices.iter().position(|&v| v == r).unwrap_or_else(|| {
+                    radices.push(r);
+                    maxima.push(0);
+                    flags.push(Big::zero());
+                    flags.len() - 1
+                });
+                maxima[i] = maxima[i].max(max);
+                flags[i].set_bit((a | b << incoming.len()) as u64, true);
+            }
+        }
+        let signals = self.lut(&select, &flags[1..]);
+        let width = 128 - radices.iter().max().unwrap().leading_zeros() as usize;
+        let largest = radices
+            .iter()
+            .zip(&maxima)
+            .map(|(&r, &m)| r * m)
+            .max()
+            .unwrap();
+        let bits = 128 - largest.leading_zeros() as usize;
+        let mut acc = vec![0; bits];
+        let mut end = 0;
+        let (pairs, tail) = carry.as_chunks::<2>();
+        assert!(tail.is_empty(), "base-four carry requires an even width");
+        let mut prev = 0;
+        for (j, &[lo, hi]) in pairs.iter().enumerate() {
+            let start = 2 * j;
+            if start >= bits {
+                return acc;
+            }
+            let one = self.xor(lo, prev);
+            let diff = self.xor(lo, hi);
+            let two = self.and(one ^ 1, diff);
+            let mut terms = vec![];
+            for (shift, active) in [one, two].into_iter().enumerate() {
+                terms.push((active, radices[0] << shift));
+                for i in 1..radices.len() {
+                    // A nonzero Booth digit needs at least one of the
+                    // three bits starting at position max(0, 2j-1).
+                    if maxima[i] >> start.saturating_sub(1) != 0 {
+                        let w = self.and(signals[i - 1], active);
+                        terms.push((w, (radices[i] ^ radices[0]) << shift));
+                    }
+                }
+            }
+            // After j pairs the partial sum equals R times the signed
+            // low 2j bits of the carry. Extend by its sign up to the
+            // maximum product width. All subsequent operations are modular.
+            let range = start..(start + width + 2).min(bits);
+            acc[end..range.end].fill(prev);
+            end = range.end;
+            let mut row = self.linear_rows(&terms, range.len());
+            for bit in &mut row {
+                *bit = self.xor(*bit, hi);
+            }
+            let sum = self.add(&acc[range.clone()], &row, hi).0;
+            acc[range].copy_from_slice(&sum);
+            prev = hi;
+        }
+        if carry.len() >= bits {
+            return acc;
+        }
+        let mut terms = vec![(prev, radices[0])];
+        for i in 1..radices.len() {
+            if maxima[i] >> (carry.len() - 1) != 0 {
+                terms.push((self.and(signals[i - 1], prev), radices[i] ^ radices[0]));
+            }
+        }
+        let top = self.linear_rows(&terms, bits - carry.len());
+        let sum = self.add(&acc[carry.len()..], &top, 0).0;
+        acc[carry.len()..].copy_from_slice(&sum);
+        acc
     }
     fn mul(&mut self, a: &[Wire], b: &[Wire]) -> Word {
         let width = a.len() + b.len();
@@ -528,6 +809,42 @@ impl Circuit {
         }
         value
     }
+    // Keep only the transitive fan-in of the funded outputs and validity
+    // bit. This removes unused position bits, carry-outs and XOR subsets.
+    fn trim(&mut self) {
+        let first = self.inputs + 1;
+        let mut ids = vec![0u32; first + self.gates.len()];
+        for &w in &self.outputs {
+            ids[(w / 2) as usize] = 1;
+        }
+        for (i, &gate) in self.gates.iter().enumerate().rev() {
+            if ids[first + i] != 0 {
+                let (Gate::Xor(a, b) | Gate::And(a, b)) = gate;
+                ids[(a / 2) as usize] = 1;
+                ids[(b / 2) as usize] = 1;
+            }
+        }
+        for (i, id) in ids[..first].iter_mut().enumerate() {
+            *id = (i * 2) as Wire;
+        }
+        let remap = |v: &[Wire], w: Wire| v[(w / 2) as usize] ^ (w & 1);
+        let mut kept = 0;
+        for i in 0..self.gates.len() {
+            if ids[first + i] == 0 {
+                continue;
+            }
+            ids[first + i] = ((first + kept) * 2) as Wire;
+            self.gates[kept] = match self.gates[i] {
+                Gate::Xor(a, b) => Gate::Xor(remap(&ids, a), remap(&ids, b)),
+                Gate::And(a, b) => Gate::And(remap(&ids, a), remap(&ids, b)),
+            };
+            kept += 1;
+        }
+        self.gates.truncate(kept);
+        for w in &mut self.outputs {
+            *w = remap(&ids, *w);
+        }
+    }
     pub fn build(p: &Profile, width: usize) -> Self {
         let inputs = p.n * p.width();
         let mut c = Self {
@@ -551,7 +868,7 @@ impl Circuit {
             }
         }
         let (v, mut valid) = match p.method {
-            Method::Variable | Method::Strict => c.variable_rank(&rows, p),
+            m if m.variable() => c.variable_rank(&rows, p),
             Method::Mixed => (c.mixed_rank(&rows), 1),
             _ => (c.constant_rank(&rows, p), 1),
         };
@@ -561,6 +878,9 @@ impl Circuit {
         }
         c.outputs = v[..width].to_vec();
         c.outputs.push(valid);
+        if p.method.compact_decoder() {
+            c.trim();
+        }
         c
     }
 }
@@ -574,4 +894,90 @@ fn bitmaps(values: impl Iterator<Item = Big>, w: usize) -> Vec<Big> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn booth_products_at_each_branch_limit() {
+        let code = variable::code(Method::Compact);
+        let w = code.precision;
+        let k = bitlen(code.limit);
+        let inputs = w + 2 * k;
+        let wires: Word = (1..=inputs).map(|i| (i * 2) as Wire).collect();
+        for stages in code.stages.windows(2) {
+            let (s, child) = (&stages[0], &stages[1]);
+            let mut c = Circuit {
+                inputs,
+                gates: vec![],
+                outputs: vec![],
+            };
+            c.outputs = c.product(
+                &wires[..w],
+                s,
+                Some(child),
+                &wires[w..w + k],
+                &wires[w + k..],
+            );
+            c.trim();
+            let mut cases = vec![];
+            for a in 0..=s.limit {
+                for b in 0..=s.limit {
+                    for q in s.start..s.start + s.span {
+                        let r = s.branch(a, q, b).radix;
+                        if r == 0 {
+                            continue;
+                        }
+                        let max = child.capacity(b, q - b) - 1;
+                        // Include runs of ones, alternating signs and all
+                        // carries at the truncation point of each child.
+                        for carry in [
+                            0,
+                            max,
+                            max.saturating_sub(1),
+                            max & 0x5555555555,
+                            max & 0xaaaaaaaaaa,
+                        ] {
+                            let address = (a | (b << k)) as u128;
+                            cases.push(((address << w) | carry, r * carry));
+                        }
+                    }
+                }
+            }
+            cases.sort_unstable();
+            cases.dedup();
+            // One u64 carries 64 independent Boolean evaluations.
+            let mut v = Vec::with_capacity(1 + inputs + c.gates.len());
+            for chunk in cases.chunks(64) {
+                v.clear();
+                v.push(0u64);
+                for bit in 0..inputs {
+                    v.push(
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .fold(0, |z, (j, &(x, _))| z | (((x >> bit) & 1) as u64) << j),
+                    );
+                }
+                let get =
+                    |v: &[u64], w: Wire| v[(w / 2) as usize] ^ 0u64.wrapping_sub((w & 1) as u64);
+                for gate in &c.gates {
+                    v.push(match *gate {
+                        Gate::Xor(a, b) => get(&v, a) ^ get(&v, b),
+                        Gate::And(a, b) => get(&v, a) & get(&v, b),
+                    });
+                }
+                for (j, &(_, expected)) in chunk.iter().enumerate() {
+                    let value = c
+                        .outputs
+                        .iter()
+                        .rev()
+                        .fold(0u128, |z, &w| 2 * z + u128::from((get(&v, w) >> j) & 1));
+                    assert_eq!(value, expected);
+                }
+            }
+        }
+    }
 }

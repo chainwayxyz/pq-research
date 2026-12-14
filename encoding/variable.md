@@ -1,8 +1,8 @@
 # Variable-composition Winternitz
 
-For a full standard Assert, the default `variable` layout uses **94,167 vB for 3,186 proof bytes**, or **29.55650 vB/B**. Use `strict` for the same full-slot code with an explicit 32-byte check on each raw opening. It costs **30.71657 vB/B**. The original `mirror` layout is still available at **31.68353 vB/B**.
+The current default is [compact](compact.md). For a full standard Assert, the earlier `variable` layout uses **94,167 vB for 3,186 proof bytes**, or **29.55650 vB/B**. Use `strict` for the same full-slot code with an explicit 32-byte check on each raw opening. It costs **30.71657 vB/B**. The original `mirror` layout is still available at **31.68353 vB/B**.
 
-The saving comes from two changes. First, a fixed total of 98 extra SHA-256 steps can move between openings. The additional assignments raise capacity by 108 bits per slot. Second, the default script uses the first SHA-256 output as the 32-byte node for translation. Both signers still supply 32-byte openings. The two scripts have different acceptance rules for raw byte strings.
+The saving comes from two changes. First, a fixed total of 98 extra SHA-256 steps can move between openings. The additional assignments raise capacity by 108 bits per slot. Second, the `variable` script uses the first SHA-256 output as the 32-byte node for translation. Both signers still supply 32-byte openings. The two scripts have different acceptance rules for raw byte strings.
 
 ## What stays fixed
 
@@ -80,7 +80,7 @@ Pair the first $k$ positions of the halves in opposite order. Since there are at
 
 At a comparator, let $a,b$ denote availability of the two incoming keys. The forward rows give the high key for $a\lor b$ and the low key for $a\land b$. The terminal complements are determined by the sorted counts. For two sorted halves with $t$ active keys in total, an absent key at zero-based position $i$ in one half corresponds to an active key at $t-1-i$ in the other half, with constant cases handled separately. The reverse rows propagate the complements. For example, the complement of $a$ is available when the high output is absent, or when the low output is absent and $b$ is present.
 
-The new profiles use reflected Gray digits $G(d)=d\oplus\lfloor d/2\rfloor$ inside the converter. A row covering a constant interval $[l,h]$ of one Gray bit needs the positive key at $h$ and, if $l>0$, the complementary key at $l-1$. The two conditions hold exactly when $l\le d\le h$. Every digit therefore selects one row per bit. From 0 through 99 there are seven initial intervals and 99 single-bit changes, giving **106 rows per chain**. This is the minimum for any injective seven-bit digit code using constant intervals.
+Both profiles use reflected Gray digits $G(d)=d\oplus\lfloor d/2\rfloor$ inside the converter. A row covering a constant interval $[l,h]$ of one Gray bit needs the positive key at $h$ and, if $l>0$, the complementary key at $l-1$. The two conditions hold exactly when $l\le d\le h$. Every digit therefore selects one row per bit. From 0 through 99 there are seven initial intervals and 99 single-bit changes, giving **106 rows per chain**. This is the minimum for any injective seven-bit digit code using constant intervals.
 
 The XOR of the Gray bits is $d\bmod 2$. The digit sum is fixed, including the 74 omission symbols, so every funded placement has the same parity. The seal can use a single parity just as in the original mirrored layout. The [garbled circuit](winternitz/src/circuit.rs) restores binary digits with free XORs, recovers crossing counts from sorted boundaries, recomputes subset ranks and runs the same carry recurrence. The [converter](winternitz/src/converter.rs) authenticates the sealed gate tape, checks the validity output and checks every selected label against its SHA-256 lock. It exports labels most-significant bit first.
 

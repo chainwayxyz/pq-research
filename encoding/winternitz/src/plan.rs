@@ -1,9 +1,9 @@
 //! The proof is one bit stream. A slot owns an exact bit range even at a transaction boundary.
 use crate::{
-    codec::{Method, Profile, distances},
+    codec::{Method, Profile, distances, template},
     converter::Converter,
     direct::table_size,
-    script::{Weights, tx_weight},
+    script::{Weights, leaves, tx_weight},
 };
 use anyhow::{Result, bail, ensure};
 use num_bigint::BigUint as Big;
@@ -87,6 +87,8 @@ pub type Plan = Vec<Vec<Input>>;
 #[derive(Clone, Copy, Debug)]
 pub enum Layout {
     Mirror,
+    Compact,
+    CompactStrict,
     Variable,
     Strict,
     Batch(Method),
@@ -98,6 +100,8 @@ impl std::str::FromStr for Layout {
     fn from_str(s: &str) -> Result<Self> {
         Ok(match s {
             "mirror" => Self::Mirror,
+            "compact" => Self::Compact,
+            "compact-strict" => Self::CompactStrict,
             "variable" => Self::Variable,
             "strict" => Self::Strict,
             "17-19" => Self::MixedDirect,
@@ -107,15 +111,134 @@ impl std::str::FromStr for Layout {
     }
 }
 pub fn totals(plan: &Plan) -> (usize, usize, usize) {
-    let weights: Vec<_> = plan
-        .iter()
-        .map(|tx| tx_weight(&tx.iter().map(|i| i.weight).collect::<Vec<_>>()))
-        .collect();
+    let weights: Vec<_> = plan.iter().map(|tx| weight(tx)).collect();
     (
         plan.len(),
         weights.iter().sum(),
         weights.iter().map(|w| w.div_ceil(4)).sum(),
     )
+}
+
+fn weight(tx: &[Input]) -> usize {
+    tx_weight(&tx.iter().map(|i| i.weight).collect::<Vec<_>>())
+}
+
+/// Greedy prediction for whole standard transactions in proof order, with
+/// room for the coinbase. Actual miner ordering and competing transactions vary.
+pub fn publication_blocks(plan: &Plan) -> usize {
+    let mut blocks = 0;
+    let mut used = 0;
+    for tx in plan {
+        let w = weight(tx);
+        if used == 0 || used + w > BLOCK_BUDGET {
+            blocks += 1;
+            used = 0;
+        }
+        used += w;
+    }
+    blocks
+}
+
+/// When splitting a standard transaction lets another slot fit at a block
+/// boundary, an additional transaction can be worth the small fee increase.
+/// The slots, scripts and their funding requirements are unchanged.
+pub fn pack_blocks(plan: Plan) -> Result<Plan> {
+    let before = publication_blocks(&plan);
+    if before < 2 {
+        return Ok(plan);
+    }
+    let mut out = vec![];
+    let mut tx = vec![];
+    let mut used = 0;
+    let mut sum = 0;
+    for input in plan.iter().flatten() {
+        let overhead = 210 + 4 * crate::script::compact_len(tx.len() + 1);
+        let next = overhead + sum + input.weight;
+        if !tx.is_empty() && (next > STANDARD || used + next > BLOCK_BUDGET) {
+            used += weight(&tx);
+            out.push(std::mem::take(&mut tx));
+            sum = 0;
+        }
+        if tx.is_empty() {
+            let single = tx_weight(&[input.weight]);
+            ensure!(single <= STANDARD, "one input exceeds the standard limit");
+            if used + single > BLOCK_BUDGET {
+                used = 0;
+            }
+        }
+        sum += input.weight;
+        tx.push(input.clone());
+    }
+    if !tx.is_empty() {
+        out.push(tx);
+    }
+    if publication_blocks(&out) < before {
+        Ok(out)
+    } else {
+        Ok(plan)
+    }
+}
+
+#[derive(Default)]
+pub struct PayloadSize {
+    pub weight: usize,
+    pub vbytes: usize,
+    pub grouped: usize,
+    pub forward: usize,
+    pub reversed: usize,
+}
+
+/// Exact weight for the supplied proof with this plan and the replay
+/// transaction shape. This is a local calculation. No keys or tables are needed.
+pub fn payload_size(plan: &Plan, data: &[u8]) -> Result<PayloadSize> {
+    let mut result = PayloadSize::default();
+    let mut offset = 0;
+    for tx in plan {
+        let mut inputs = Vec::with_capacity(tx.len());
+        for input in tx {
+            let p = Profile::new(input.method)?;
+            let mut witness = bitcoin::Witness::new();
+            let mut reverse = false;
+            for &slot in &input.slots {
+                ensure!(slot.start == offset, "unexpected proof offset");
+                let (parts, r) = template(&p, slot.read(data)?, slot.bits, input.mirror)?;
+                reverse = r;
+                for part in parts {
+                    witness.push(part);
+                }
+                offset += slot.bits;
+            }
+            let ends = vec![vec![[0; 32]; p.n]; input.slots.len()];
+            let options = leaves(&p, &ends, input.mirror)?;
+            let (index, leaf) = options
+                .iter()
+                .enumerate()
+                .find(|(_, l)| l.items == witness.len() && l.reverse == reverse)
+                .ok_or_else(|| anyhow::anyhow!("missing funded leaf"))?;
+            if p.method.compact() {
+                if Some(leaf.items) == p.grouped_items() {
+                    result.grouped += 1;
+                } else if reverse {
+                    result.reversed += 1;
+                } else {
+                    result.forward += 1;
+                }
+            }
+            witness.push(&leaf.script);
+            witness.push(vec![0; 65 + 32 * index]);
+            let w = 4 * 41 + witness.size();
+            ensure!(w <= input.weight, "payload exceeds signer budget");
+            inputs.push(w);
+        }
+        let w = tx_weight(&inputs);
+        result.weight += w;
+        result.vbytes += w.div_ceil(4);
+    }
+    ensure!(
+        offset == data.len().saturating_mul(8),
+        "incomplete proof plan"
+    );
+    Ok(result)
 }
 
 pub struct Resources {
@@ -156,7 +279,13 @@ static PRICES: LazyLock<HashMap<Method, (usize, Weights, Weights)>> = LazyLock::
         .map(Method::Radix)
         .into_iter()
         .chain([8, 12, 16, 17, 19, 20].map(Method::Direct))
-        .chain([Method::Mixed, Method::Variable, Method::Strict]);
+        .chain([
+            Method::Mixed,
+            Method::Variable,
+            Method::Strict,
+            Method::Compact,
+            Method::CompactStrict,
+        ]);
     methods
         .map(|m| {
             let p = Profile::new(m).unwrap();
@@ -190,6 +319,11 @@ fn mirror_slot(bits: usize) -> Method {
 // also the cheapest. Never exceed the chain count, depth or verification
 // work of the corresponding slot in the original mirrored plan.
 fn short(bits: usize, full: Method, reference: Method) -> Result<(Method, usize)> {
+    // The mirrored one-byte case has a direct dictionary with its own
+    // translation security argument. Keep that construction for this cap.
+    if matches!(reference, Method::Direct(_)) {
+        return Ok((reference, PRICES[&reference].2.input[1]));
+    }
     let cap = Profile::new(reference)?;
     let max_steps = cap.last();
     let max_hashes = cap.verification_hashes();
@@ -197,26 +331,49 @@ fn short(bits: usize, full: Method, reference: Method) -> Result<(Method, usize)
     if bits <= cap.bits && PRICES[&reference].2.input[1] < best.1 {
         best = (reference, PRICES[&reference].2.input[1]);
     }
+    if full.compact() && reference == Method::Radix(101) {
+        let prior = if full.guard() {
+            Method::Strict
+        } else {
+            Method::Variable
+        };
+        let (width, _, weights) = price(prior)?;
+        if bits <= *width && weights.input[1] < best.1 {
+            best = (prior, weights.input[1]);
+        }
+    }
     let mut ways = Big::from(1u8);
     let mut counts = [0usize; 100];
     let mut hashes = 0;
-    for (i, d) in distances(max_steps).take(cap.n - 1).enumerate() {
+    for (i, d) in distances(max_steps, full.compact())
+        .take(cap.n - 1)
+        .enumerate()
+    {
         let m = i + 1;
-        hashes += d + 1;
+        hashes += d;
         if hashes > max_hashes {
             break;
         }
-        counts[d] += 1;
-        ways = ways * m / counts[d];
+        counts[d - 1] += 1;
+        ways = ways * m / counts[d - 1];
         let mut space = ways.clone();
         for r in 1..=cap.n - m {
             space = space * (m + r) / r;
             if space.bits() > bits as u64 {
-                let method = Method::Short {
-                    opened: m,
-                    omitted: r,
-                    max_steps,
-                    strict: full.guard(),
+                let method = if full.compact() {
+                    Method::Tail {
+                        opened: m,
+                        omitted: r,
+                        max_steps,
+                        strict: full.guard(),
+                    }
+                } else {
+                    Method::Short {
+                        opened: m,
+                        omitted: r,
+                        max_steps,
+                        strict: full.guard(),
+                    }
                 };
                 let p = Profile::new(method)?;
                 let cost = Weights::new(&p, false).input[1];
@@ -339,9 +496,15 @@ pub fn plan(bytes: usize, layout: Layout, ceiling: usize) -> Result<Plan> {
             batch(&mut out, &mut at, 8 * x, a, ceiling)?;
             batch(&mut out, &mut at, length - 8 * x, b, ceiling)?;
         }
-        Layout::Mirror | Layout::Variable | Layout::Strict => {
+        Layout::Mirror
+        | Layout::Variable
+        | Layout::Strict
+        | Layout::Compact
+        | Layout::CompactStrict => {
             let full = match layout {
                 Layout::Variable => Method::Variable,
+                Layout::Compact => Method::Compact,
+                Layout::CompactStrict => Method::CompactStrict,
                 Layout::Strict => Method::Strict,
                 _ => Method::Radix(101),
             };
@@ -383,11 +546,16 @@ pub fn plan(bytes: usize, layout: Layout, ceiling: usize) -> Result<Plan> {
             out.push(group);
         }
     }
-    // For some short proofs the earlier guarded layout is already cheaper,
-    // including its small last input. Compare whole, independently rounded
-    // transactions so requiring the guards never raises the old budget.
-    if matches!(layout, Layout::Strict)
-        && let Ok(previous) = plan(bytes, Layout::Mirror, ceiling)
+    // Tail costs and per-transaction rounding can favor a former layout on
+    // small proofs. A guarded request only considers guarded alternatives.
+    let alternative = match layout {
+        Layout::Compact => Some(Layout::Variable),
+        Layout::CompactStrict => Some(Layout::Strict),
+        Layout::Strict => Some(Layout::Mirror),
+        _ => None,
+    };
+    if let Some(alternative) = alternative
+        && let Ok(previous) = plan(bytes, alternative, ceiling)
         && totals(&previous).2 < totals(&out).2
     {
         return Ok(previous);

@@ -21,7 +21,13 @@ fn circuit(p: &Profile, width: usize) -> Arc<Circuit> {
         let p = Profile::new(Method::Variable).unwrap();
         Arc::new(Circuit::build(&p, p.bits))
     });
-    if p.method.variable() && width == crate::variable::bits() {
+    static COMPACT: LazyLock<Arc<Circuit>> = LazyLock::new(|| {
+        let p = Profile::new(Method::Compact).unwrap();
+        Arc::new(Circuit::build(&p, p.bits))
+    });
+    if p.method.compact() && width == p.bits {
+        Arc::clone(&COMPACT)
+    } else if p.method.variable() && width == p.bits {
         Arc::clone(&FULL)
     } else {
         Arc::new(Circuit::build(p, width))
@@ -76,7 +82,11 @@ fn parity(p: &Profile) -> Option<bool> {
             .sum();
         // Each crossing subtracts one from the digit sum and flips exactly
         // one Gray bit. All assignments therefore have the same parity.
-        let crossings = usize::from(p.method.variable()) * crate::variable::EXTRA;
+        let crossings = if p.method.variable() {
+            crate::variable::code(p.method).extra
+        } else {
+            0
+        };
         !(nominal + crossings).is_multiple_of(2)
     })
 }
@@ -241,6 +251,13 @@ impl Converter {
             op.rank.bits() <= self.width as u64,
             "rank outside funded bit range"
         );
+        ensure!(
+            self.width > 0
+                && self.width <= self.p.bits
+                && self.locks.len() == self.width + 1
+                && self.adapters.len() == self.p.n * self.p.width(),
+            "wrong dense converter dimensions"
+        );
         let active = translate::recover(&self.ctx, &self.p, &self.pins, &self.table, op)?;
         let prefix = [&b"Clementine/public-half/v1"[..], &self.ctx].concat();
         let c = circuit(&self.p, self.width);
@@ -320,5 +337,57 @@ impl Converter {
         }
         out.reverse();
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::open;
+    use num_bigint::BigUint;
+
+    #[test]
+    #[ignore = "generates and authenticates two full compact converters"]
+    fn independent_compact_copies_for_one_signature() -> Result<()> {
+        let p = Profile::new(Method::CompactStrict)?;
+        let signer = Signer::new(p.clone());
+        let ends = signer.ends.clone();
+        let mut first = Converter::generate(&signer, p.bits)?;
+        let second = Converter::generate(&signer, p.bits)?;
+        let value = BigUint::from_bytes_be(&vec![0xa6; p.bits / 8]);
+        let (items, reverse) = signer.sign(value.clone(), p.bits, true)?;
+        let opening = open(&p, &ends, &items, reverse)?;
+        let a = first.recover(&opening)?;
+        let b = second.recover(&opening)?;
+        assert_eq!(a.len(), p.bits);
+        assert_eq!(b.len(), p.bits);
+        for i in 0..p.bits {
+            let j = p.bits - 1 - i;
+            let bit = usize::from(value.bit(j as u64));
+            let ha = hash(&[&a[i]]);
+            let hb = hash(&[&b[i]]);
+            assert_eq!(ha, first.locks[j][bit]);
+            assert_eq!(hb, second.locks[j][bit]);
+            assert!(!first.locks[j].contains(&hb));
+            assert!(!second.locks[j].contains(&ha));
+        }
+
+        first.body[0][0] ^= 1;
+        let err = first.recover(&opening).unwrap_err();
+        assert!(err.to_string().contains("gate tape authentication"));
+        first.body[0][0] ^= 1;
+        first.locks[p.bits][1][0] ^= 1;
+        assert!(first.recover(&opening).is_err());
+        first.locks[p.bits][1][0] ^= 1;
+        assert_eq!(first.recover(&opening)?, a);
+        let pin = first.pins[0].pop().unwrap();
+        assert!(first.recover(&opening).is_err());
+        first.pins[0].push(pin);
+        let adapter = first.adapters.pop().unwrap();
+        assert!(first.recover(&opening).is_err());
+        first.adapters.push(adapter);
+        first.locks.pop();
+        assert!(first.recover(&opening).is_err());
+        Ok(())
     }
 }

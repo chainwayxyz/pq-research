@@ -3,7 +3,7 @@ use num_bigint::BigUint;
 use std::{fs, path::PathBuf};
 use winternitz::{
     codec::{Method, Profile},
-    plan::{STANDARD, plan, totals},
+    plan::{STANDARD, payload_size, plan, totals},
     replay::replay,
 };
 
@@ -65,6 +65,11 @@ fn check(proof: &[u8], method: &str, txs: usize) -> Result<(usize, usize)> {
         Some(&labels),
         true,
     )?;
+    let predicted = payload_size(&groups, proof)?;
+    assert_eq!(
+        (predicted.weight, predicted.vbytes),
+        (result.weight, result.vbytes)
+    );
     assert_eq!((result.txs, result.labels), (txs, proof.len() * 8));
     assert!(result.weight <= upper_wu && result.vbytes <= upper_vb);
     assert_eq!(fs::read(recovered)?, proof);
@@ -80,4 +85,43 @@ fn check(proof: &[u8], method: &str, txs: usize) -> Result<(usize, usize)> {
         );
     }
     Ok((result.weight, result.vbytes))
+}
+
+#[test]
+#[ignore = "starts Bitcoin Core from CORE_BIN and verifies all three compact leaves"]
+fn all_compact_presentations_and_tail() -> Result<()> {
+    let p = Profile::new(Method::Compact)?;
+    let mut late = p.encode(BigUint::from(223u8) << 2120usize)?.1;
+    late.sort_unstable_by(|a, b| b.cmp(a));
+    late.rotate_left(1);
+    let value = p.decode(0, &late)?.to_bytes_be();
+    // Zero uses the grouped schedule, all ones need the universal
+    // schedule, and the final full slot saves weight on the reverse leaf.
+    let mut data = vec![0; 268 * 3 + 1];
+    data[268..536].fill(255);
+    data[804 - value.len()..804].copy_from_slice(&value);
+    data[804] = 0xa3;
+    for method in ["compact", "compact-strict"] {
+        check(&data, method, 1)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "starts Bitcoin Core from CORE_BIN and publishes a two-block proof"]
+fn packed_compact_strict_publication() -> Result<()> {
+    let bin = PathBuf::from(std::env::var_os("CORE_BIN").context("set CORE_BIN")?);
+    let proof: Vec<_> = (0..65104).map(|i| i as u8).collect();
+    let plan =
+        winternitz::plan::pack_blocks(plan(proof.len(), "compact-strict".parse()?, STANDARD)?)?;
+    let result = replay(&bin, &proof, &plan, false, None, None, false)?;
+    let predicted = payload_size(&plan, &proof)?;
+    assert_eq!(
+        (predicted.weight, predicted.vbytes),
+        (result.weight, result.vbytes)
+    );
+    assert_eq!((result.txs, result.labels), (22, 1984));
+    assert_eq!((result.weight, result.vbytes), (7_842_754, 1_960_697));
+    assert_eq!(result.blocks, 2);
+    Ok(())
 }

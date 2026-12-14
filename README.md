@@ -9,12 +9,12 @@
 - [Efficient Bitcoin encoding for Garbled STARK verifiers](encoding/README.md) measures the Bitcoin block space needed to publish those proof bytes and recover their garbled-circuit input labels.
 - [Efficient garbling of garbled STARK verifiers](garbling/README.md) studies the off-chain size of a garbled verifier, the time to generate it and the time to evaluate it.
 
-The default [variable-composition Winternitz encoding](encoding/variable.md) budgets **29.55650 vB per serialized proof byte** in a full standard Assert. For **80,000 proof bytes**, the exact upper budget is **2,364,921 vB in 26 transactions**. This saves 170,200 vB compared with the earlier mirrored radix-101 layout. The verifier consumes one ordered stream of **640,000 authenticated 32-byte labels**.
+The default [compact Winternitz encoding](encoding/compact.md) budgets **29.35075 vB per original proof byte** in a full standard Assert. For **80,000 proof bytes**, the upper budget is **2,348,428 vB in 25 transactions**. Bitcoin Core 32.1 confirmed a counter of that length in **2,317,244 vB**. The offchain converter recovers one ordered stream of **640,000 authenticated 32-byte labels**.
 
-Both new layouts keep the original SHA-256 chain sizes. The default hashes each raw opening to a full-width node before translation. Use `--method strict` to also check each raw opening’s 32-byte length in Script, at **30.71657 vB/B**. The dense converter and verifier still lack an end-to-end post-quantum security reduction. [Measurements and reproduction](encoding/README.md)
+Full slots retain the original 382 independent SHA-256 chains, each 100 steps long. Use `--method compact-strict` for explicit 32-byte raw witness checks in Script at **30.50000 vB/B**. The [one-time security comparison](encoding/chain-security.md) covers the chains. An end-to-end post-quantum reduction for the dense converter and garbled verifier remains open. [Measurements and reproduction](encoding/README.md)
 
 ```sh
-cargo run --release --locked -- size 80000
+cargo run --release --locked -- size 80000 --details
 ```
 
 ## License

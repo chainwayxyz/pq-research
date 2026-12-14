@@ -9,8 +9,10 @@ use winternitz::{
     codec::{Method, Profile, Signer, choose, hops, open, space},
     converter::Converter,
     hash,
-    plan::{Layout, STANDARD, plan, resources, totals},
-    script::{Weights, leaf, tx_weight},
+    plan::{
+        Layout, STANDARD, pack_blocks, payload_size, plan, publication_blocks, resources, totals,
+    },
+    script::{Weights, leaf, leaves, tx_weight},
 };
 
 // Simulate 64 independent placements at once. This compares the Boolean
@@ -32,6 +34,22 @@ fn check_rank_circuit(p: &Profile, width: usize) -> Result<()> {
         excess[omitted] += 1;
         assert!(p.decode(0, &excess).is_err());
         invalid.extend([excess, vec![0; p.n]]);
+    }
+    if p.method.compact() {
+        // Move three distance-one openings 48 places. The total work,
+        // per-boundary limits and histogram still match, but a prefix
+        // lies outside the 32-entry window of retained suffix sums.
+        let mut counts = p.counts.clone();
+        counts[99] -= 3;
+        counts[51] += 3;
+        let digits: Vec<_> = counts
+            .iter()
+            .enumerate()
+            .flat_map(|(d, &n)| std::iter::repeat_n(d, n))
+            .collect();
+        assert_eq!(digits.iter().map(|&d| 100 - d).sum::<usize>(), 9440);
+        assert!(p.decode(0, &digits).is_err());
+        invalid.push(digits);
     }
     let valid = u64::MAX >> invalid.len();
     let lanes = 64 - invalid.len();
@@ -73,21 +91,29 @@ fn check_rank_circuit(p: &Profile, width: usize) -> Result<()> {
 #[test]
 fn variable_rank_circuit() -> Result<()> {
     let p = Profile::new(Method::Variable)?;
-    check_rank_circuit(&p, p.bits)
+    check_rank_circuit(&p, p.bits)?;
+    let p = Profile::new(Method::Compact)?;
+    check_rank_circuit(&p, p.bits)?;
+    check_rank_circuit(&p, p.bits - 13)
 }
 
 #[test]
 #[ignore = "builds the dense rank circuits for both layouts at every final width"]
 fn every_dense_final_circuit() -> Result<()> {
     let mut seen = HashSet::new();
-    for bytes in 1..=531 {
-        for layout in [Layout::Variable, Layout::Strict] {
+    for bytes in (1..=536).chain((268 * 16 + 1)..=268 * 17) {
+        for layout in [
+            Layout::Variable,
+            Layout::Strict,
+            Layout::Compact,
+            Layout::CompactStrict,
+        ] {
             let groups = plan(bytes, layout, STANDARD)?;
             let input = groups.iter().flatten().last().unwrap();
             let width = input.slots[0].bits;
             let p = Profile::new(input.method)?;
             if !matches!(p.method, Method::Direct(_))
-                && seen.insert((p.method.variable(), p.counts.clone(), width))
+                && seen.insert((p.method.variable(), p.prefix(), p.counts.clone(), width))
             {
                 check_rank_circuit(&p, width)?;
             }
@@ -112,9 +138,13 @@ fn ranks(width: usize, n: usize) -> impl Iterator<Item = Big> {
 fn placement_capacity_with_the_same_chain_budget() -> Result<()> {
     // Inclusion-exclusion on bounded compositions counts every placement,
     // even those not expressible by the funded script.
-    let p = Profile::new(Method::Variable)?;
-    let m = p.n - p.counts[p.last()];
-    for (minimum, bits) in [(1, 2205), (2, 2192)] {
+    for (method, minimum, bits) in [
+        (Method::Variable, 1, 2205),
+        (Method::Variable, 2, 2192),
+        (Method::Compact, 1, 2192),
+    ] {
+        let p = Profile::new(method)?;
+        let m = p.n - p.counts[p.last()];
         let total = p.verification_hashes() - minimum * m;
         let radix = p.last() + p.prefix() + 1 - minimum;
         let mut sums = [Big::default(), Big::default()];
@@ -166,16 +196,18 @@ fn variable_ranks_have_the_original_chain_budget() -> Result<()> {
 }
 
 // Ask rust-bitcoin to size the complete witness, including CompactSize
-// lengths. The stripped input is 41 bytes and the control path is one or
-// two levels deep, as in the Core harness.
+// lengths. Include the stripped input and the control path for the
+// leaf the signer selected from the complete funded tree.
 fn input_weight(p: &Profile, ends: &[Key], w: &[Vec<u8>], reverse: bool) -> Result<usize> {
-    let mut roster = ends.to_vec();
-    if reverse {
-        roster.reverse();
-    }
+    let options = leaves(p, &[ends.to_vec()], p.method.mirrored())?;
+    let (index, chosen) = options
+        .iter()
+        .enumerate()
+        .find(|(_, l)| l.reverse == reverse && l.items == w.len())
+        .unwrap();
     let mut wire = Witness::from_slice(w);
-    wire.push(leaf(p, &[roster])?);
-    wire.push(vec![0; 65 + 32 * usize::from(reverse)]);
+    wire.push(&chosen.script);
+    wire.push(vec![0; 65 + 32 * index]);
     Ok(4 * 41 + wire.size())
 }
 
@@ -322,6 +354,8 @@ fn raw_width_rule_is_distinct_from_endpoint_authentication() -> Result<()> {
 #[test]
 fn public_material_includes_the_exact_tail() -> Result<()> {
     for (layout, slots, nodes, bytes) in [
+        (Layout::Compact, 299, 11_515_256, 17_894_078_496),
+        (Layout::CompactStrict, 299, 11_515_256, 17_894_078_496),
         (Layout::Variable, 302, 11_622_830, 21_243_578_336),
         (Layout::Strict, 302, 11_622_830, 21_243_578_336),
         (Layout::Mirror, 318, 12_245_662, 31_502_961_760),
@@ -381,14 +415,20 @@ fn variable_signer_budgets_and_ranges() -> Result<()> {
 
 #[test]
 fn authenticated_variable_and_partial_slots() -> Result<()> {
-    for (bytes, expected) in [(531, 70_525_408), (266, 0), (80000, 15_430_528)] {
-        let groups = plan(bytes, Layout::Variable, STANDARD)?;
+    for (layout, bytes, expected) in [
+        (Layout::Variable, 531, 70_525_408),
+        (Layout::Variable, 266, 0),
+        (Layout::Variable, 80000, 15_430_528),
+        (Layout::Compact, 268, 59_939_968),
+        (Layout::CompactStrict, 80000, 31_968_032),
+    ] {
+        let groups = plan(bytes, layout, STANDARD)?;
         let input = groups.iter().flatten().last().unwrap();
         let p = Profile::new(input.method)?;
         let width = input.slots[0].bits;
         let signer = Signer::new(p.clone());
         let ends = signer.ends.clone();
-        let converter = Converter::generate(&signer, width)?;
+        let mut converter = Converter::generate(&signer, width)?;
         assert_eq!(Converter::public_bytes(&p, width)?, converter.bytes());
         if expected != 0 {
             assert_eq!(converter.bytes(), expected);
@@ -403,8 +443,22 @@ fn authenticated_variable_and_partial_slots() -> Result<()> {
             assert_eq!(hash(&[key]), converter.locks[i][1]);
             assert_ne!(hash(&[key]), converter.locks[i][0]);
         }
+        if p.method.compact() {
+            // A 1-step opening still needs its own authenticated node.
+            let i = op.digits.iter().position(|&d| d == 99).unwrap();
+            op.suffix[i][0][0] ^= 1;
+            assert!(converter.recover(&op).is_err());
+            op.suffix[i][0][0] ^= 1;
+            op.rank += 1u8;
+            assert!(converter.recover(&op).is_err());
+            op.rank -= 1u8;
+            converter.locks[0][1][0] ^= 1;
+            assert!(converter.recover(&op).is_err());
+            converter.locks[0][1][0] ^= 1;
+        }
         op.suffix[0][0][0] ^= 1;
         assert!(converter.recover(&op).is_err());
+        op.suffix[0][0][0] ^= 1;
         op.suffix[0].pop();
         assert!(converter.recover(&op).is_err());
     }
@@ -447,5 +501,266 @@ fn every_final_slot_width() -> Result<()> {
         assert!(input_weight(&p, &ends, &w, reverse)? <= input.weight);
     }
     assert!(seen.into_iter().all(|used| used));
+    Ok(())
+}
+
+#[test]
+fn compact_reference_vectors() -> Result<()> {
+    // Independent bucket and selector calculation using Python math.comb.
+    let p = Profile::new(Method::Compact)?;
+    let counter: Vec<u8> = (0..268).map(|i| i as u8).collect();
+    for (v, expected, wu) in [
+        (
+            Big::default(),
+            "d27d7cf6abdea224211b6e7965f177ca4abe40a1bde4221425eddce13c9c8725",
+            30741,
+        ),
+        (
+            Big::from(1u8),
+            "97b70c0d91d6828e984b9dcb824b70b10af025dad55b7ed53b620ba0b860ab6b",
+            30742,
+        ),
+        (
+            (Big::from(1u8) << p.bits) - 1u8,
+            "3af12574cd09f780a0234ebf299112d0a4efee16260f5d01abf1805ff7e6e09e",
+            31272,
+        ),
+        (
+            Big::from_bytes_be(&counter),
+            "bbffa779fb994d02c39d6cf7dca38b8390ac5d5b66676bff7b49384ef84f7b78",
+            31012,
+        ),
+    ] {
+        let digits: Vec<_> = p
+            .encode(v.clone())?
+            .1
+            .into_iter()
+            .map(|x| x as u8)
+            .collect();
+        assert_eq!(hex::encode(hash(&[&digits])), expected);
+        let signer = Signer::new(p.clone());
+        let ends = signer.ends.clone();
+        let (w, reverse) = signer.sign(v.clone(), p.bits, true)?;
+        assert_eq!(input_weight(&p, &ends, &w, reverse)?, wu);
+        assert_eq!(open(&p, &ends, &w, reverse)?.rank, v);
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_roster_and_shift_schedule() -> Result<()> {
+    let p = Profile::new(Method::Compact)?;
+    let strict = Profile::new(Method::CompactStrict)?;
+    assert_eq!((p.bits, p.n, p.last(), p.prefix()), (2144, 382, 100, 0));
+    assert_eq!((p.verification_hashes(), p.witness_items()), (9440, 718));
+    assert_eq!(p.counts, strict.counts);
+    for v in ranks(p.bits, 1024) {
+        let (_, digits) = p.encode(v.clone())?;
+        assert_eq!(p.decode(0, &digits)?, v);
+        assert_eq!(digits.iter().filter(|&&d| d < 100).count(), 308);
+        assert_eq!(digits.iter().map(|&d| 100 - d).sum::<usize>(), 9440);
+    }
+    // This histogram needs the universal schedule. Arrange it so
+    // reverse selectors save more than the extra control-block level.
+    let mut late = p.encode(Big::from(223u8) << 2120usize)?.1;
+    late.sort_unstable_by(|a, b| b.cmp(a));
+    late.rotate_left(1);
+    let mut choices = HashSet::new();
+    for v in ranks(p.bits, 64).chain([p.decode(0, &late)?]) {
+        let signer = Signer::new(p.clone());
+        let ends = signer.ends.clone();
+        let (w, reverse) = signer.sign(v.clone(), p.bits, true)?;
+        choices.insert((w.len(), reverse));
+        for (profile, size, weight) in [(&p, 19989, 31446), (&strict, 21221, 32678)] {
+            let op = open(profile, &ends, &w, reverse)?;
+            assert_eq!(op.rank, v);
+            let funded = leaves(profile, std::slice::from_ref(&ends), true)?;
+            let shape: Vec<_> = funded
+                .iter()
+                .map(|l| (l.script.len(), l.items, l.reverse))
+                .collect();
+            assert_eq!(
+                shape,
+                [
+                    (size - 174, 665, false),
+                    (size, 718, false),
+                    (size, 718, true)
+                ]
+            );
+            assert_eq!(Weights::new(profile, true).input[1], weight);
+            assert!(input_weight(profile, &ends, &w, reverse)? <= weight);
+            assert!(open(profile, &ends, &w, !reverse).is_err());
+            let fixed = w.len() - 188 * 2;
+            for i in [0, 119, 120, 239, 240, fixed - 1, fixed, w.len() - 1] {
+                let mut bad = w.clone();
+                bad[i] = vec![0xff; 31];
+                assert!(open(profile, &ends, &bad, reverse).is_err());
+            }
+            let mut out_of_pool = w.clone();
+            out_of_pool[240] = vec![120];
+            assert!(open(profile, &ends, &out_of_pool, reverse).is_err());
+        }
+    }
+    assert_eq!(
+        choices,
+        HashSet::from([(665, false), (718, false), (718, true)])
+    );
+    Ok(())
+}
+
+#[test]
+fn compact_publication_budgets_and_block_boundaries() -> Result<()> {
+    for (layout, n, tx, wu, vb) in [
+        (Layout::Compact, 3216, 1, 377566, 94392),
+        (Layout::CompactStrict, 3216, 1, 392350, 98088),
+        (Layout::Compact, 65104, 21, 7644705, 1911187),
+        (Layout::CompactStrict, 65104, 21, 7944065, 1986027),
+        (Layout::Compact, 80000, 25, 9393662, 2348428),
+        (Layout::CompactStrict, 80000, 25, 9761506, 2440389),
+    ] {
+        let plain = plan(n, layout, STANDARD)?;
+        assert_eq!(totals(&plain), (tx, wu, vb));
+        let packed = pack_blocks(plain.clone())?;
+        if matches!(layout, Layout::CompactStrict) && n == 65104 {
+            assert_eq!(
+                (publication_blocks(&plain), publication_blocks(&packed)),
+                (3, 2)
+            );
+            assert_eq!(totals(&packed), (22, 7944279, 1986081));
+        } else {
+            assert_eq!(totals(&packed), totals(&plain));
+        }
+        let mut at = 0;
+        let mut compare = plain.iter().flatten();
+        for group in packed {
+            assert!(tx_weight(&group.iter().map(|i| i.weight).collect::<Vec<_>>()) <= STANDARD);
+            for input in group {
+                let prev = compare.next().unwrap();
+                assert_eq!((input.method, input.weight), (prev.method, prev.weight));
+                for slot in input.slots {
+                    assert_eq!((slot.start, slot.bits), (at, (8 * n - at).min(2144)));
+                    at += slot.bits;
+                }
+            }
+        }
+        assert!(compare.next().is_none());
+        assert_eq!(at, 8 * n);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "checks every byte-sized remainder with small and full mirrored reference slots"]
+fn compact_tail_bounds_and_fallbacks() -> Result<()> {
+    for offset in [0, 268, 268 * 16, 268 * 298] {
+        for n in offset + 1..=offset + 268 {
+            let mirror = plan(n, Layout::Mirror, STANDARD)?;
+            for (current, prior, guard) in [
+                (Layout::Compact, Layout::Variable, false),
+                (Layout::CompactStrict, Layout::Strict, true),
+            ] {
+                let groups = plan(n, current, STANDARD)?;
+                assert!(totals(&groups).2 <= totals(&plan(n, prior, STANDARD)?).2);
+                assert!(totals(&groups).2 <= totals(&mirror).2);
+                let mut reference = mirror.iter().flatten();
+                let mut at = 0;
+                for tx in &groups {
+                    assert!(
+                        tx_weight(&tx.iter().map(|i| i.weight).collect::<Vec<_>>()) <= STANDARD
+                    );
+                    for i in tx {
+                        let old = Profile::new(reference.next().unwrap().method)?;
+                        let p = Profile::new(i.method)?;
+                        assert!(p.n <= old.n && p.last() + p.prefix() <= old.last());
+                        assert!(p.verification_hashes() <= old.verification_hashes());
+                        if guard {
+                            assert!(!matches!(
+                                p.method,
+                                Method::Compact
+                                    | Method::Variable
+                                    | Method::Short { strict: false, .. }
+                                    | Method::Tail { strict: false, .. }
+                            ));
+                        }
+                        assert_eq!(i.slots.len(), 1);
+                        let slot = i.slots[0];
+                        assert_eq!(slot.start, at);
+                        assert!(slot.bits > 0 && slot.bits <= p.bits);
+                        at += slot.bits;
+                    }
+                }
+                assert_eq!(at, n * 8);
+                // Exercise the complete signing and opening path on the
+                // last input, including true short, full and legacy slots.
+                let input = groups.iter().flatten().last().unwrap();
+                let p = Profile::new(input.method)?;
+                let width = input.slots[0].bits;
+                let v = (Big::from(1u8) << width) - 1u8;
+                let signer = Signer::new(p.clone());
+                let ends = signer.ends.clone();
+                let (w, reverse) = signer.sign(v.clone(), width, input.mirror)?;
+                assert_eq!(open(&p, &ends, &w, reverse)?.rank, v);
+                assert!(input_weight(&p, &ends, &w, reverse)? <= input.weight);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "serialize both 80,000-byte counter publications without starting a node"]
+fn compact_counter_transactions() -> Result<()> {
+    let proof: Vec<_> = (0..80000).map(|i| i as u8).collect();
+    for (layout, wu, vb) in [
+        (Layout::Compact, 9_268_941, 2_317_244),
+        (Layout::CompactStrict, 9_636_785, 2_409_205),
+    ] {
+        let groups = plan(proof.len(), layout, STANDARD)?;
+        let mut weights = vec![];
+        let mut grouped = 0;
+        for tx in groups {
+            let mut inputs = vec![];
+            for input in tx {
+                let p = Profile::new(input.method)?;
+                let s = input.slots[0];
+                let v = s.read(&proof)?;
+                let signer = Signer::new(p.clone());
+                let ends = signer.ends.clone();
+                let (w, rev) = signer.sign(v.clone(), s.bits, input.mirror)?;
+                grouped += usize::from(Some(w.len()) == p.grouped_items());
+                assert_eq!(open(&p, &ends, &w, rev)?.rank, v);
+                let actual = input_weight(&p, &ends, &w, rev)?;
+                assert!(actual <= input.weight);
+                inputs.push(actual);
+            }
+            weights.push(tx_weight(&inputs));
+        }
+        assert_eq!((weights.len(), grouped), (25, 275));
+        assert_eq!(weights.iter().sum::<usize>(), wu);
+        assert_eq!(weights.iter().map(|w| w.div_ceil(4)).sum::<usize>(), vb);
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_file_prices_match_counter_replays() -> Result<()> {
+    let data: Vec<_> = (0..80000).map(|i| i as u8).collect();
+    for (layout, wu, vb) in [
+        (Layout::Compact, 9_268_941, 2_317_244),
+        (Layout::CompactStrict, 9_636_785, 2_409_205),
+        (Layout::Variable, 9_414_537, 2_353_643),
+        (Layout::Strict, 9_785_841, 2_446_469),
+        (Layout::Mirror, 10_111_775, 2_527_953),
+    ] {
+        let groups = plan(data.len(), layout, STANDARD)?;
+        let size = payload_size(&groups, &data)?;
+        assert_eq!((size.weight, size.vbytes), (wu, vb));
+        if matches!(layout, Layout::Compact | Layout::CompactStrict) {
+            assert_eq!((size.grouped, size.forward, size.reversed), (275, 23, 0));
+        }
+    }
+    let groups = plan(268, Layout::Compact, STANDARD)?;
+    assert!(payload_size(&groups, &data).is_err());
+    assert!(payload_size(&groups, &data[..267]).is_err());
     Ok(())
 }

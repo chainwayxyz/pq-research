@@ -5,7 +5,7 @@ use crate::{
     converter::Converter,
     direct::Dictionary,
     plan::{Assembler, Input, Plan, Slot, logical_value},
-    script::{leaf, tx_weight},
+    script::{leaves, tx_weight},
     variable,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -118,25 +118,19 @@ struct PathSpend {
     script: Vec<u8>,
     control: Vec<u8>,
 }
-fn path(script: Vec<u8>, other: Option<Vec<u8>>, reverse: bool) -> Result<PathSpend> {
+fn path(scripts: Vec<Vec<u8>>, selected: usize) -> Result<PathSpend> {
     // Public, disposable regtest internal key (the generator).
     let internal = XOnlyPublicKey::from_str(
         "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
     )?;
+    let script = scripts.get(selected).context("missing spend path")?.clone();
     let scriptbuf = ScriptBuf::from_bytes(script.clone());
-    let fallback = ScriptBuf::from_bytes(vec![0]);
+    let depth = u8::try_from(scripts.len())?;
     let mut b = TaprootBuilder::new();
-    if let Some(s) = other {
-        let sibling = ScriptBuf::from_bytes(s);
-        let (fw, rw) = if reverse {
-            (sibling, scriptbuf.clone())
-        } else {
-            (scriptbuf.clone(), sibling)
-        };
-        b = b.add_leaf(1, fw)?.add_leaf(2, rw)?.add_leaf(2, fallback)?;
-    } else {
-        b = b.add_leaf(1, scriptbuf.clone())?.add_leaf(1, fallback)?;
+    for (i, bytes) in scripts.into_iter().enumerate() {
+        b = b.add_leaf((i + 1) as u8, ScriptBuf::from_bytes(bytes))?;
     }
+    b = b.add_leaf(depth, ScriptBuf::from_bytes(vec![0]))?;
     let tree = b
         .finalize(&Secp256k1::verification_only(), internal)
         .map_err(|_| anyhow!("incomplete Taproot tree"))?;
@@ -220,19 +214,12 @@ fn make_input(
         witness.extend(w);
         reverse = r;
     }
-    let fw = leaf(&p, &ends)?;
-    let path = if i.mirror {
-        let mut rev = ends.clone();
-        rev[0].reverse();
-        let rw = leaf(&p, &rev)?;
-        if reverse {
-            path(rw, Some(fw), true)?
-        } else {
-            path(fw, Some(rw), false)?
-        }
-    } else {
-        path(fw, None, false)?
-    };
+    let options = leaves(&p, &ends, i.mirror)?;
+    let index = options
+        .iter()
+        .position(|l| l.items == witness.len() && l.reverse == reverse)
+        .context("missing funded leaf for witness")?;
+    let path = path(options.into_iter().map(|l| l.script).collect(), index)?;
     Ok(Prepared {
         p,
         slots: i.slots.clone(),
@@ -337,7 +324,7 @@ pub fn replay(
     let locks = locks.context("empty stream")?;
     let lock_paths: Vec<_> = locks
         .iter()
-        .map(|k| path([&[0xa8, 32][..], k, &[0x87]].concat(), None, false))
+        .map(|k| path(vec![[&[0xa8, 32][..], k, &[0x87]].concat()], 0))
         .collect::<Result<_>>()?;
     let node = Node::start(bin, false)?;
     node.rpc("createwallet", &["encoding"])?;
@@ -366,7 +353,8 @@ pub fn replay(
         // A shift may not reach below the mobile digests into the pending
         // endpoint selectors, even though those are on the same stack.
         let mut bad = first.witness.clone();
-        bad[2 * variable::MOBILE] = scriptnum(variable::MOBILE);
+        let mobile = variable::code(first.p.method).digits.len();
+        bad[2 * mobile] = scriptnum(mobile);
         reject(&node, serialize_hex(&spend(&[(&first.path, &bad)], &coins)))?;
     }
     let mut pending = HashSet::new();
@@ -439,7 +427,7 @@ pub fn replay(
                 w.pop() == Some(p.path.control.clone()) && w.pop() == Some(p.path.script.clone()),
                 "incorrect funded script path"
             );
-            let items = p.p.witness_items();
+            let items = p.witness.len() / p.slots.len();
             ensure!(w.len() == items * p.slots.len(), "invalid witness count");
             for ((s, ends), w) in p.slots.iter().zip(&p.ends).zip(w.chunks_exact(items)) {
                 let op = open(&p.p, ends, w, p.reverse)?;

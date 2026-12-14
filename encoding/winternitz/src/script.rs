@@ -2,7 +2,7 @@
 use crate::{
     Key,
     codec::{FIXED, Method, PAIRS, Profile, scriptnum},
-    variable::{self, DOUBLES, MOBILE, SHIFTS},
+    variable,
 };
 use anyhow::{Result, ensure};
 pub fn compact_len(n: usize) -> usize {
@@ -29,7 +29,7 @@ fn steps(out: &mut Vec<u8>, n: usize) {
         out.push(0xa8);
     }
 }
-fn body(out: &mut Vec<u8>, p: &Profile, ends: &[Key]) {
+fn body(out: &mut Vec<u8>, p: &Profile, ends: &[Key], grouped: bool) {
     let guard: &[u8] = if p.method.guard() {
         &[0x82, 1, 32, 0x88]
     } else {
@@ -38,18 +38,24 @@ fn body(out: &mut Vec<u8>, p: &Profile, ends: &[Key]) {
     if p.method.variable() {
         // Fixed pairs and shift selectors are already on the altstack.
         // Hash each mobile opening to its nominal endpoint, then allocate
-        // exactly EXTRA more hashes by rolling among the resulting digests.
-        for d in (1..=MOBILE).rev() {
+        // a fixed number of additional hashes by rolling among the resulting digests.
+        let c = variable::code(p.method);
+        for &d in c.digits.iter().rev() {
             out.extend(guard);
-            steps(out, p.last() + 1 - d);
+            steps(out, p.last() + p.prefix() - d);
             out.push(0x6b);
         }
-        out.extend(std::iter::repeat_n(0x6c, MOBILE));
-        for i in 0..SHIFTS {
+        out.extend(std::iter::repeat_n(0x6c, c.digits.len()));
+        let moves = if grouped {
+            variable::GROUPED.len()
+        } else {
+            c.shifts
+        };
+        for i in 0..moves {
             out.extend([0x6c, 0x7a]); // FROMALTSTACK ROLL
-            out.push(if i < DOUBLES { 0xaa } else { 0xa8 });
+            steps(out, c.step(grouped, i));
         }
-        out.extend(std::iter::repeat_n(0x6b, MOBILE));
+        out.extend(std::iter::repeat_n(0x6b, c.digits.len()));
     }
     for end in ends.iter().rev() {
         out.push(32);
@@ -58,15 +64,15 @@ fn body(out: &mut Vec<u8>, p: &Profile, ends: &[Key]) {
     let take = &[0x6c, 0x7a, 0x6c, 0x82, 1, 32, 0x88];
     if p.method.variable() {
         // DEPTH 1SUB ROLL takes the oldest remaining selector. The following
-        // ROLL removes an endpoint. All MOBILE numeric selectors are needed:
+        // ROLL removes an endpoint. All pending numeric selectors are needed:
         // consuming one as a digest would leave a 32-byte item as an index.
-        for _ in 0..MOBILE {
+        for _ in &variable::code(p.method).digits {
             out.extend([0x74, 0x8c, 0x7a, 0x7a, 0x6c, 0x88]);
         }
         for d in variable::fixed(p) {
             out.extend([0x6c, 0x7a, 0x6c]);
             out.extend(guard);
-            steps(out, p.last() + 1 - d);
+            steps(out, p.last() + p.prefix() - d);
             out.push(0x88);
         }
     } else if p.method == Method::Mixed {
@@ -101,33 +107,79 @@ fn body(out: &mut Vec<u8>, p: &Profile, ends: &[Key]) {
     }
 }
 pub fn max_slots(p: &Profile) -> usize {
-    if p.prefix() != 0 {
+    if p.prefix() != 0 || p.method.variable() {
         return 1;
     }
     let items = 2 * (p.n - p.counts[p.last()]);
     (998 / items).min((999 - p.n) / items)
 }
+/// The universal leaf in the supplied roster order.
 pub fn leaf(p: &Profile, rosters: &[Vec<Key>]) -> Result<Vec<u8>> {
+    make_leaf(p, rosters, false)
+}
+
+/// Leaves are committed before the proof is known, in this order at
+/// depths 1, 2, ... . A reserved sibling closes the last pair.
+pub struct Leaf {
+    pub script: Vec<u8>,
+    pub items: usize,
+    pub reverse: bool,
+}
+pub fn leaves(p: &Profile, rosters: &[Vec<Key>], mirror: bool) -> Result<Vec<Leaf>> {
+    let fw = leaf(p, rosters)?;
+    let items = p.witness_items() * rosters.len();
+    let mut out = vec![];
+    if mirror && let Some(items) = p.grouped_items() {
+        out.push(Leaf {
+            script: make_leaf(p, rosters, true)?,
+            items,
+            reverse: false,
+        });
+    }
+    out.push(Leaf {
+        script: fw,
+        items,
+        reverse: false,
+    });
+    if mirror {
+        ensure!(
+            p.method.mirrored() && rosters.len() == 1,
+            "unexpected mirrored roster"
+        );
+        let reversed = rosters[0].iter().copied().rev().collect();
+        out.push(Leaf {
+            script: leaf(p, &[reversed])?,
+            items,
+            reverse: true,
+        });
+    }
+    Ok(out)
+}
+fn make_leaf(p: &Profile, rosters: &[Vec<Key>], grouped: bool) -> Result<Vec<u8>> {
     ensure!(
         !rosters.is_empty()
             && rosters.len() <= max_slots(p)
             && rosters.iter().all(|e| e.len() == p.n),
         "invalid input rosters"
     );
-    let items = rosters.len() * p.witness_items();
+    let items = if grouped {
+        p.grouped_items().unwrap()
+    } else {
+        rosters.len() * p.witness_items()
+    };
     let mut out = vec![0x74];
     out.extend(number(items));
     out.push(0x88);
     out.extend(std::iter::repeat_n(0x6b, initial_moves(p, items)));
     for ends in rosters {
-        body(&mut out, p, ends);
+        body(&mut out, p, ends, grouped);
     }
     out.push(0x51);
     Ok(out)
 }
 fn initial_moves(p: &Profile, items: usize) -> usize {
     if p.method.variable() {
-        items - 2 * MOBILE
+        items - 2 * variable::code(p.method).digits.len()
     } else {
         items
     }
@@ -164,12 +216,16 @@ impl Weights {
             selector
         };
         let mut fragment = vec![];
-        body(&mut fragment, p, &vec![[0; 32]; p.n]);
+        body(&mut fragment, p, &vec![[0; 32]; p.n], false);
         let shifts = if p.method.variable() {
-            SHIFTS * (1 + scriptnum(MOBILE - 1).len())
+            let c = variable::code(p.method);
+            c.shifts * (1 + scriptnum(c.digits.len() - 1).len())
         } else {
             0
         };
+        // The grouped leaf is optional for the signer. Budget the cheaper
+        // universal presentation with both control blocks one level deeper.
+        let extra_depth = usize::from(mirror && p.method.compact());
         let mut input = vec![0];
         for k in 1..=max_slots(p) {
             let items = p.witness_items() * k;
@@ -179,7 +235,8 @@ impl Weights {
                     + k * (34 * m + paid + shifts)
                     + compact_len(length)
                     + length
-                    + 66,
+                    + 66
+                    + 32 * extra_depth,
             );
         }
         Self { input }

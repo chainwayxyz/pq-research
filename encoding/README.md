@@ -1,16 +1,20 @@
 # Efficient Bitcoin encoding for Garbled STARK verifiers
 
-The default `variable` layout spends **94,167 vB per 3,186 original proof bytes** in a full standard transaction, or **29.55650 vB/B**. That reduces the mirrored radix-101 budget by **6.71%**. Use the [integer calculator](winternitz/src/plan.rs) for the exact proof length. It prices the last slot and rounds each transaction separately.
+The default `compact` layout publishes **268 proof bytes per one-time slot**. The signer can budget **94,392 vB for a full 3,216-byte standard Assert**, or **29.35075 vB/B**. This saves 7.36% against mirrored radix 101. The [calculator](winternitz/src/plan.rs) prices the actual last slot and rounds each transaction separately. An 80,000-byte counter measured **28.96555 vB/B** in Bitcoin Core.
 
-| Layout | Full tx vB/B | 80,000 B upper budget | Standard Asserts | 80,000 B counter replay |
+| Layout | Full tx upper vB/B | 80,000 B upper budget | Standard Asserts | 80,000 B counter replay |
 |---|---:|---:|---:|---:|
-| `variable` (default) | **29.55650** | **2,364,921 vB** | 26 | **2,353,643 vB** |
+| `compact` (default) | **29.35075** | **2,348,428 vB** | **25** | **2,317,244 vB** |
+| `compact-strict` | 30.50000 | 2,440,389 vB | 25 | 2,409,205 vB |
+| `variable` | 29.55650 | 2,364,921 vB | 26 | 2,353,643 vB |
 | `strict` | 30.71657 | 2,457,747 vB | 26 | 2,446,469 vB |
 | `mirror` (original radix 101) | 31.68353 | 2,535,121 vB | 27 | 2,527,953 vB |
 
-All three use 32-byte starts, signer openings, endpoints and labels. Each full slot uses 382 independent chains of 100 SHA-256 steps, with 308 openings and a fixed 9,790 verification steps. The new layouts redistribute 98 steps among openings to encode **2,124 bits per slot**, up from 2,016. In `variable`, the first hash gives a 32-byte node for any permitted raw item. Use `strict` to retain the explicit 32-byte raw witness checks in Script. Its full-transaction saving is **3.05%**. [Codebook, Script and converter](variable.md) · [One-time chain security in the quantum random-oracle model](chain-security.md)
+**Choose the acceptance rule before funding.** All five signers use 32-byte openings. Use `compact-strict` to keep the original explicit 32-byte raw witness checks in Script. It saves 3.74% on full transactions. In `compact`, Script checks the hash paths and the offchain converter requires 32-byte openings and authenticates every supplied node. This relies on honest chain generation and the hash assumptions in the [one-time security argument](chain-security.md). Existing commitments keep their original method. Each new slot needs fresh keys and a commitment to its leaves and bit range.
 
-A *signed byte* is one original proof byte. It produces eight 32-byte active Lamport labels per verifier copy. A *slot* has its own one-time signing key and funded proof-bit range. For 80,000 bytes, 301 full 2,124-bit slots and one 676-bit tail yield **640,000 labels**. The offchain converter material is **21.24 GB per copy**, down from 31.50 GB. Each Assert spends previously funded inputs and creates one output. Funding, settlement and PQ authorization have separate costs. [Core replay](winternitz/src/replay.rs)
+Each full slot keeps 382 independent chains of 100 SHA-256 steps, 308 openings and 74 omissions. The compact methods redistribute 144 steps, with a fixed total of 9,440 verification hashes. A shorter script groups these steps where possible. Two universal scripts cover every rank. All three release the same logical proof bits. [Compact code and weight derivation](compact.md) · [Earlier variable composition](variable.md)
+
+A *signed byte* is one original proof byte. It produces eight 32-byte Lamport labels per verifier copy. For 80,000 bytes, 298 full slots and a 136-byte tail produce **640,000 authenticated labels**. The public converter material is **17,894,078,496 bytes per copy**, down from 21,243,578,336 in `variable` and 31,502,961,760 in `mirror`. Funding, settlement and PQ authorization have separate costs. The dense converter and garbled verifier still lack an end-to-end post-quantum security reduction.
 
 ## Published WOTS-to-Lamport results
 
@@ -45,7 +49,9 @@ The on-chain columns are signer-size upper budgets for one full standard transac
 
 | Winternitz method | Original B / active labels per slot | Full tx vB / original B | vB/B | Public converter B per slot | Rust setup / evaluation, s |
 |---|---:|---:|---:|---:|---:|
-| Variable composition | 265½ / 2,124 | 94,167 / 3,186 | **29.55650** | 70,525,408 | 2.613 / 1.482 |
+| Compact | 268 / 2,144 | 94,392 / 3,216 | **29.35075** | 59,939,968 | 1.573 / 0.747 |
+| Compact with raw length checks | 268 / 2,144 | 98,088 / 3,216 | 30.50000 | 59,939,968 | 1.763 / 0.793 |
+| Variable composition | 265½ / 2,124 | 94,167 / 3,186 | 29.55650 | 70,525,408 | 2.613 / 1.482 |
 | Variable composition with raw length checks | 265½ / 2,124 | 97,863 / 3,186 | 30.71657 | 70,525,408 | 2.286 / 1.339 |
 | Mirrored radix 101 | 252 / 2,016 | 95,811 / 3,024 | 31.68353 | 99,291,808 | 3.854 / 2.178 |
 | Batched radix 79 | 121 / 968 | 97,302 / 2,904 | 33.50620 | 27,459,904 | 0.727 / 0.372 |
@@ -55,50 +61,73 @@ The on-chain columns are signer-size upper budgets for one full standard transac
 | Batched radix 25 | 20 / 160 | 99,522 / 2,340 | 42.53077 | 1,289,376 | 0.036 / 0.020 |
 | Batched radix 16 | 20 / 160 | 99,694 / 2,220 | 44.90721 | **1,154,816** | 0.039 / 0.022 |
 
-The first three rows were timed on the same AMD EPYC 9V74 host under concurrent load. The two variable layouts use the same offchain algorithm and reuse only the public circuit topology. Their timing differences reflect run-to-run variation. Timings in the other rows are the earlier measurements.
+The compact measurements used Rust 1.100.1 on an AMD EPYC 9V74. The two compact layouts share their offchain algorithm. Only public circuit topology is cached. Run-to-run load affects the timings. The remaining rows retain the earlier measurements.
 
 The fixed-composition profiles encode proof bits as the positions of public digit multiplicities among independent SHA-256 chains. The evaluator can move forward from a disclosed node. Changing the placement must also move backward somewhere because the exponent sum is fixed. Threshold tables convert the reachable suffixes into authenticated digit labels. A sealed garbled circuit decodes their rank, checks the slot’s range and exports exactly one active label per proof bit. The mixed-stage code also permits selected equal-sum histogram changes. [Placement codec](winternitz/src/codec.rs) · [Threshold translation](winternitz/src/translate.rs) · [Garbled rank circuit](winternitz/src/circuit.rs)
 
-Batching shares a Tapscript among several independent slots within the 1,000-item stack limit. The two variable layouts and radix 101 offer forward and reversed rosters in two committed leaves. The signer chooses the cheaper presentation and the receiver restores the original wire order. Transaction grouping uses the 400,000 WU standard transaction ceiling and rounds each transaction’s vsize separately. [Layout and budgets](winternitz/src/plan.rs) · [BIP342 resource limits](https://bips.dev/342/#resource-limits)
+Batching shares a Tapscript among several independent slots within the 1,000-item stack limit. The four variable-composition layouts and mirrored radix 101 offer forward and reversed rosters. The compact tree adds a grouped forward leaf. The signer chooses the cheaper presentation and the receiver restores the original wire order. Transaction grouping uses the 400,000 WU standard transaction ceiling and rounds each transaction’s vsize separately. [Layout and budgets](winternitz/src/plan.rs) · [BIP342 resource limits](https://bips.dev/342/#resource-limits)
 
 A direct lookup alternative uses independent labels and eliminates the garbled rank decoder for small slots. For example, the 8-bit profile uses 24,320 public bytes per slot and has a full-transaction rate of 96.82946 vB per original byte. The component argument assumes honest setup, one signature per master and ideal hash oracles. An end-to-end post-quantum reduction for the dense converter and garbled verifier remains open. [Direct lookup rates, Rust timings and security argument](direct-lookup.md)
 
 ## Reproduce the measurements
 
-Run from the repository root. The calculator accepts exact byte lengths. Add `--details` to count all chain nodes and price the public converters without generating keys. Add `--copies N` for multiple verifier copies, which share the same chain roster. The `convert` command benchmarks a single slot. It accepts a file of up to 265 whole bytes with the new profiles. Use `replay` for larger files or an exact plan spanning several slots.
+From the repository root, run `python3 encoding/check_compact.py` for an independent arithmetic check of the 80,000-byte examples. It uses the Python standard library and needs no keys or node.
+
+The Rust calculator accepts exact byte counts. Use `--details` to count chain nodes and public converter bytes without generating keys. Use `--copies N` to price independent verifier copies sharing the same roster. Use `size --payload proof.bin --details` to calculate the exact signer size and leaf choices for a local proof with the replay transaction shape. It needs no keys, converter setup or node. The `convert` benchmark accepts an optional `--payload` file of up to 268 bytes with the compact profiles. Use `replay` for an exact multi-slot plan.
 
 ```sh
 cargo test --release --locked
-cargo run --release --locked -- size 3186 80000 81920 --details
-cargo run --release --locked -- size 80000 --method strict --details
+cargo run --release --locked -- size 3216 80000 81920 --details
+cargo run --release --locked -- size 80000 --method compact-strict --details
+cargo run --release --locked -- size 80000 --method variable --details
 cargo run --release --locked -- size 80000 --method mirror --details
-cargo run --release --locked -- convert --method variable --repeats 3
-cargo run --release --locked -- convert --method strict --repeats 3
-cargo run --release --locked -- convert --method 101 --repeats 3
+cargo run --release --locked -- size 65104 --method compact-strict --pack-blocks
+cargo run --release --locked -- convert --method compact --repeats 3
+cargo run --release --locked -- convert --method compact-strict --repeats 3
 ```
 
-Set `CORE_BIN` to the directory containing `bitcoind` and `bitcoin-cli` for the regtest checks. Replay reads a proof file as one bit stream. By default it verifies all proof bytes and evaluates the final converter. Add `--all-slots` to check every converter, or `--labels-to` to also write consecutive 32-byte labels in proof order, most-significant bit first. The 80,000-byte run stores over 21.24 GB of temporary files until confirmation. Allow at least 23 GB free for converters, serialization and regtest.
+Set `CORE_BIN` to the directory containing `bitcoind` and `bitcoin-cli`. The extended tests include a sweep of the final-slot circuits. Replay reads a file as one bit stream, recovers every byte from mined transactions and evaluates the final converter. Add `--all-slots` to check every converter, or `--labels-to` to check them all and write consecutive 32-byte labels in proof order, most-significant bit first. For 80,000 bytes allow at least 20 GB free for one compact replay with all converters, including temporary files and regtest.
 
 ```sh
 CORE_BIN="$CORE_BIN" cargo test --release --locked -- --ignored
 out=$(mktemp -d)
 python3 -c 'import sys; sys.stdout.buffer.write((bytes(range(256)) * 313)[:80000])' > "$out/proof.bin"
-cargo run --release --locked -- replay "$out/proof.bin" --bin-dir "$CORE_BIN" \
-    --recover-to "$out/recovered.bin" --labels-to "$out/labels.bin"
-cmp "$out/proof.bin" "$out/recovered.bin"
-wc -c "$out/labels.bin"
+for method in compact compact-strict; do
+    cargo run --release --locked -- size --payload "$out/proof.bin" --method "$method" --details
+    cargo run --release --locked -- replay "$out/proof.bin" --bin-dir "$CORE_BIN" \
+        --method "$method" --recover-to "$out/$method.bin" --labels-to "$out/$method.labels"
+    cmp "$out/proof.bin" "$out/$method.bin"
+    wc -c "$out/$method.labels"
+done
 ```
 
-Bitcoin Core 32.1 accepted the 80,000-byte counter under its standard policy in three publication blocks for each layout. The default replay used **9,414,537 WU** and the strict replay used **9,785,841 WU**. Both recovered every byte and authenticated all **640,000 labels** in proof order, totaling 20,480,000 bytes. The mirrored replay used **10,111,775 WU** and checked the final 928 labels, reproducing the earlier Core 31.1 result. The proof and weights are deterministic. Fresh keys give a different label file on each run.
+### Bitcoin Core 32.1 regtest
 
-We also replayed the first **65,104 bytes** of the same counter to match the GOAT input length. These runs recovered the bytes and authenticated the final slot. They measure publication at that length without executing a STARK verifier. Block counts depend on how whole transactions fit together.
+The 80,000-byte counter used **9,268,941 WU** under `compact` and **9,636,785 WU** under `compact-strict`. Both confirmed in three publication blocks. The grouped leaf handled 275 full slots. The other 23 used the universal forward leaf. Each run recovered all bytes and authenticated 640,000 labels totaling 20,480,000 bytes. New setups generate new labels. The payload fixes the weights.
+
+The width checks cost four script bytes per opening in the compact profiles. The actual weights depend on the selector values and which leaf is available. These additional 80,000-byte replays used 25 standard Asserts each and checked the recovered bytes and final 1,088 labels.
+
+| Input | Compact vB | Compact vB/B | Compact-strict vB | Compact-strict vB/B |
+|---|---:|---:|---:|---:|
+| All zero bytes | 2,295,838 | 28.69797 | 2,387,799 | 29.84749 |
+| SHAKE256 output | 2,317,367 | 28.96709 | 2,409,328 | 30.11660 |
+| All `ff` bytes | 2,335,447 | 29.19309 | 2,427,408 | 30.34260 |
+
+The SHAKE256 input was the ASCII string `pq-research/compact-measurement/v1`, with 80,000 output bytes. These synthetic fixtures measure publication and translation. The harness does not verify a STARK.
+
+For comparison with the GOAT input length, the first **65,104 bytes** of the counter gave the following results. These runs authenticated the final slot. Whole transactions must fit in a block. The optional `--pack-blocks` flag splits groups only if doing so reduces the number of blocks predicted from the upper weights, in proof order, using a 3,996,000 WU budget. Actual block contents and miner ordering can differ.
 
 | Layout | Standard Asserts | Upper budget | Replay | Publication blocks |
 |---|---:|---:|---:|---:|
+| `compact` | 21 | **1,911,187 vB** | **1,885,803 vB** | 2 |
+| `compact-strict` | 21 | 1,986,027 vB | 1,960,643 vB | 2 |
+| `compact-strict --pack-blocks` | 22 | 1,986,081 vB | 1,960,697 vB | 2 |
 | `variable` | 21 | 1,924,612 vB | 1,915,445 vB | 2 |
 | `strict` | 21 | 2,000,154 vB | 1,990,987 vB | 3 |
 | `mirror` | 22 | 2,064,046 vB | 2,058,197 vB | 3 |
 
-The Core tests also exercise the reverse leaf, half-byte boundaries and a four-bit tail across two transactions. They reject a damaged opening and a shift outside the mobile pool, spend a selected Lamport hashlock and check that the opposite lock rejects the same preimage. The radix-25 regression covers 18,728 labels for a 2,341-byte counter across two transactions using 100,431 vB. Regtest uses disposable Taproot internal keys. Deployment requires a PQ-secure output that binds the slot roster and bit ranges.
+For `compact-strict` at this length the extra transaction costs 54 vB. It reduces the upper-weight prediction from three blocks to two. The measured counter already fit in two without splitting.
 
-For comparison, `--direct-miner` raises the transaction limit to 3,996,000 WU. This requires miner cooperation. The same counter used three oversized transactions and 2,352,405 vB under `variable`, or 2,445,231 vB under `strict`. These runs recovered all bytes and translated the final 676 bits. The tables above use standard transactions throughout.
+The [Core tests](winternitz/tests/regtest.rs) exercise all three compact leaves, cross-transaction recovery and the earlier half-byte slot boundaries. The [replay harness](winternitz/src/replay.rs) checks rejection of a damaged opening and an out-of-pool shift, spends a selected Lamport hashlock and verifies that the opposite lock rejects the same label. Regtest uses disposable Taproot internal keys. Deployment requires a PQ-secure output binding the roster and proof ranges.
+
+For direct miner submission, `--direct-miner` raises the transaction limit to 3,996,000 WU. This requires miner cooperation. Three oversized transactions used 2,316,059 vB for the 80,000-byte counter under `compact` and 2,408,020 vB under `compact-strict`. These runs checked the recovered bytes and final 1,088 labels. All tables above use standard transactions.

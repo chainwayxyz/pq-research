@@ -9,7 +9,10 @@ use std::{
 use winternitz::{
     codec::{Method, Profile, Signer, open},
     direct,
-    plan::{BLOCK_BUDGET, Layout, STANDARD, logical_value, plan, resources, totals},
+    plan::{
+        BLOCK_BUDGET, Layout, STANDARD, logical_value, pack_blocks, payload_size, plan,
+        publication_blocks, resources, totals,
+    },
     replay::{Translation, replay},
 };
 
@@ -25,13 +28,19 @@ struct Cli {
 enum Command {
     /// Count exact proof bytes, standard transactions and signer-size upper budgets.
     Size {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "payload", conflicts_with = "payload")]
         bytes: Vec<usize>,
-        /// variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
-        #[arg(long, default_value = "variable")]
+        /// Read a local proof file and print its exact signed size and upper budget.
+        #[arg(long)]
+        payload: Option<PathBuf>,
+        /// compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
+        #[arg(long, default_value = "compact")]
         method: Layout,
         #[arg(long)]
         direct_miner: bool,
+        /// Allow extra standard transactions to reduce the number of publication blocks.
+        #[arg(long, conflicts_with = "direct_miner")]
+        pack_blocks: bool,
         /// Count chain nodes and price public converter material without generating any keys.
         #[arg(long)]
         details: bool,
@@ -41,8 +50,8 @@ enum Command {
     },
     /// Generate the public converter and authenticate the labels for one exact-width slot.
     Convert {
-        /// variable and strict use a final-slot roster for a short payload.
-        #[arg(long, default_value = "variable")]
+        /// Variable compositions use a final-slot roster for a short payload.
+        #[arg(long, default_value = "compact")]
         method: Method,
         #[arg(long)]
         payload: Option<PathBuf>,
@@ -54,11 +63,14 @@ enum Command {
         proof: PathBuf,
         #[arg(long)]
         bin_dir: PathBuf,
-        /// variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
-        #[arg(long, default_value = "variable")]
+        /// compact, compact-strict, variable, strict, mirror, 16/25/47/70/79/101, mixed, d8/d12/d16/d17/d19/d20, 17-19, or 25-47.
+        #[arg(long, default_value = "compact")]
         method: Layout,
         #[arg(long)]
         direct_miner: bool,
+        /// Allow extra standard transactions to reduce the number of publication blocks.
+        #[arg(long, conflicts_with = "direct_miner")]
+        pack_blocks: bool,
         #[arg(long)]
         recover_to: Option<PathBuf>,
         /// Write every authenticated label in proof order (32 bytes per proof bit).
@@ -72,25 +84,53 @@ enum Command {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Size {
-            bytes,
+            mut bytes,
+            payload,
             method,
             direct_miner,
+            pack_blocks: pack,
             details,
             copies,
         } => {
             ensure!(copies > 0, "copies must be positive");
+            let payload = payload.map(fs::read).transpose()?;
+            if let Some(data) = &payload {
+                bytes.push(data.len());
+            }
             for n in bytes {
                 let plan = plan(
                     n,
                     method,
                     if direct_miner { BLOCK_BUDGET } else { STANDARD },
                 )?;
+                let plan = if pack { pack_blocks(plan)? } else { plan };
                 let (tx, wu, vb) = totals(&plan);
+                if pack {
+                    println!(
+                        "{} publication blocks at upper weights in proof order",
+                        publication_blocks(&plan)
+                    );
+                }
                 println!(
                     "{n} proof B, {} labels per copy, {tx} Assert tx, {wu} WU, {vb} vB upper budget ({:.5} vB/B)",
                     8 * n,
                     vb as f64 / n as f64
                 );
+                if let Some(data) = &payload {
+                    let actual = payload_size(&plan, data)?;
+                    println!(
+                        "{} WU, {} vB for this payload ({:.5} vB/B)",
+                        actual.weight,
+                        actual.vbytes,
+                        actual.vbytes as f64 / n as f64
+                    );
+                    if details && actual.grouped + actual.forward + actual.reversed > 0 {
+                        println!(
+                            "{} grouped, {} universal forward, {} universal reversed compact inputs",
+                            actual.grouped, actual.forward, actual.reversed
+                        );
+                    }
+                }
                 let direct_only = plan
                     .iter()
                     .flatten()
@@ -131,10 +171,11 @@ fn main() -> Result<()> {
                     "input must fit one slot"
                 );
                 if method.variable() {
-                    let layout = if method == Method::Strict {
-                        Layout::Strict
-                    } else {
-                        Layout::Variable
+                    let layout = match method {
+                        Method::Compact => Layout::Compact,
+                        Method::CompactStrict => Layout::CompactStrict,
+                        Method::Strict => Layout::Strict,
+                        _ => Layout::Variable,
                     };
                     let input = plan(data.len(), layout, STANDARD)?;
                     // A multi-slot legacy fallback can be cheaper for the
@@ -191,6 +232,7 @@ fn main() -> Result<()> {
             bin_dir,
             method,
             direct_miner,
+            pack_blocks: pack,
             recover_to,
             labels_to,
             all_slots,
@@ -201,6 +243,7 @@ fn main() -> Result<()> {
                 method,
                 if direct_miner { BLOCK_BUDGET } else { STANDARD },
             )?;
+            let plan = if pack { pack_blocks(plan)? } else { plan };
             let r = replay(
                 &bin_dir,
                 &data,

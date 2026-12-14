@@ -57,9 +57,20 @@ fn measured_transaction_budgets() -> Result<()> {
 #[test]
 fn no_padding_even_across_transactions() -> Result<()> {
     for layout in [
-        "variable", "strict", "mirror", "25", "mixed", "d17", "d19", "d20",
+        "compact",
+        "compact-strict",
+        "variable",
+        "strict",
+        "mirror",
+        "25",
+        "mixed",
+        "d17",
+        "d19",
+        "d20",
     ] {
-        for n in [1, 2, 3, 20, 251, 252, 253, 3024, 3025] {
+        for n in [
+            1, 2, 3, 20, 251, 252, 253, 267, 268, 269, 3024, 3025, 3216, 3217,
+        ] {
             let mut bytes: Vec<_> = (0..n).map(|i| (i * 173) as u8).collect();
             bytes[n - 1] = 0;
             let ps = plan(n, layout.parse()?, STANDARD)?;

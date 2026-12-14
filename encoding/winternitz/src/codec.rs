@@ -90,40 +90,67 @@ pub enum Method {
         max_steps: usize,
         strict: bool,
     },
+    Compact,
+    CompactStrict,
+    /// Fixed composition including distance one, with raw 32-byte node pins.
+    Tail {
+        opened: usize,
+        omitted: usize,
+        max_steps: usize,
+        strict: bool,
+    },
 }
 impl Method {
     pub fn variable(self) -> bool {
-        matches!(self, Self::Variable | Self::Strict)
+        matches!(self, Self::Variable | Self::Strict) || self.compact()
+    }
+    pub fn compact(self) -> bool {
+        matches!(self, Self::Compact | Self::CompactStrict)
+    }
+    pub(crate) fn compact_decoder(self) -> bool {
+        self.compact() || matches!(self, Self::Tail { .. })
     }
     pub fn mirrored(self) -> bool {
         self.variable() || self == Self::Radix(101)
     }
     pub(crate) fn gray(self) -> bool {
-        self.variable() || matches!(self, Self::Short { .. })
+        self.variable() || matches!(self, Self::Short { .. } | Self::Tail { .. })
     }
     pub(crate) fn guard(self) -> bool {
-        !matches!(self, Self::Variable | Self::Short { strict: false, .. })
+        !matches!(
+            self,
+            Self::Variable
+                | Self::Compact
+                | Self::Short { strict: false, .. }
+                | Self::Tail { strict: false, .. }
+        )
     }
 }
 
-// The next occurrence of distance d multiplies the histogram denominator
-// by k and costs h = ceil((d+1)/2) hash opcodes. At 16 WU/bit the marginal
-// penalty is log2(k) + h/16. Compare k^16 * 2^h exactly. The first 308
-// occurrences need fewer than 16 copies of any one distance.
-static DISTANCES: LazyLock<Vec<usize>> = LazyLock::new(|| {
-    let mut candidates: Vec<_> = (1..=99)
-        .flat_map(|d| (1u128..=16).map(move |k| (k.pow(16) << ((d + 2) / 2), d)))
+// For distance h (including any normalization step), rank the k-th
+// occurrence by k^16 * 2^ceil(h/2). This trades histogram multiplicity
+// against hash opcodes using integer arithmetic at 16 WU/bit.
+fn priorities(minimum: usize) -> Vec<usize> {
+    let mut candidates: Vec<_> = (minimum..=100)
+        .flat_map(|h| (1u128..=16).map(move |k| ((k.pow(16) << h.div_ceil(2)), h)))
         .collect();
     candidates.sort_unstable();
-    candidates.into_iter().take(308).map(|(_, d)| d).collect()
-});
-pub(crate) fn distances(max_steps: usize) -> impl Iterator<Item = usize> {
-    DISTANCES.iter().copied().filter(move |&d| d < max_steps)
+    candidates.into_iter().take(308).map(|(_, h)| h).collect()
+}
+static NORMALIZED: LazyLock<Vec<usize>> = LazyLock::new(|| priorities(2));
+static RAW: LazyLock<Vec<usize>> = LazyLock::new(|| priorities(1));
+pub(crate) fn distances(max_steps: usize, raw: bool) -> impl Iterator<Item = usize> {
+    let options = if raw { &RAW } else { &NORMALIZED };
+    options.iter().copied().filter(move |&h| h <= max_steps)
 }
 impl std::str::FromStr for Method {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
-        let m = if s == "variable" {
+        let m = if s == "compact" {
+            Self::Compact
+        } else if s == "compact-strict" {
+            Self::CompactStrict
+        } else if s == "variable" {
             Self::Variable
         } else if s == "strict" {
             Self::Strict
@@ -152,15 +179,25 @@ impl Profile {
             omitted: r,
             max_steps,
             ..
+        }
+        | Method::Tail {
+            opened: m,
+            omitted: r,
+            max_steps,
+            ..
         } = method
         {
             ensure!(
                 (2..=100).contains(&max_steps)
-                    && (1..=DISTANCES.len()).contains(&m)
+                    && (1..=RAW.len()).contains(&m)
                     && (1..=382 - m).contains(&r),
                 "invalid short roster"
             );
-            let selected: Vec<_> = distances(max_steps).take(m).collect();
+            let raw = matches!(method, Method::Tail { .. });
+            let selected: Vec<_> = distances(max_steps, raw)
+                .take(m)
+                .map(|h| h - usize::from(!raw))
+                .collect();
             ensure!(selected.len() == m, "insufficient chain distances");
             let last = *selected.iter().max().unwrap();
             let mut counts = vec![0; last + 1];
@@ -174,6 +211,15 @@ impl Profile {
                 counts,
                 n: m + r,
                 bits,
+            });
+        }
+        if method.variable() {
+            let c = variable::code(method);
+            return Ok(Self {
+                method,
+                counts: c.counts.clone(),
+                n: c.counts.iter().sum(),
+                bits: c.bits(),
             });
         }
         let groups: &[(usize, usize)] = match method {
@@ -200,7 +246,6 @@ impl Profile {
             Method::Direct(19) => &[(1, 7), (3, 1)],
             Method::Direct(20) => &[(1, 7), (4, 1)],
             Method::Mixed => &[],
-            Method::Variable | Method::Strict => variable::GROUPS,
             _ => bail!("unsupported Winternitz profile {method:?}"),
         };
         let counts = if method == Method::Mixed {
@@ -214,7 +259,6 @@ impl Profile {
         let bits = match method {
             Method::Direct(k) => k,
             Method::Mixed => 160,
-            Method::Variable | Method::Strict => variable::bits(),
             _ => (space(&counts).bits() as usize - 1) / 8 * 8,
         };
         Ok(Self {
@@ -230,11 +274,25 @@ impl Profile {
     /// The variable profile hashes the raw item once to obtain a full-width
     /// node before checking the remaining distance to the endpoint.
     pub fn prefix(&self) -> usize {
-        usize::from(self.method.variable() || matches!(self.method, Method::Short { .. }))
+        usize::from(matches!(
+            self.method,
+            Method::Variable | Method::Strict | Method::Short { .. }
+        ))
     }
+    /// Item count on the universal leaf. A compact roster also admits
+    /// a shorter forward leaf with a different, unambiguous item count.
     pub fn witness_items(&self) -> usize {
         2 * (self.n - self.counts[self.last()])
-            + usize::from(self.method.variable()) * variable::SHIFTS
+            + if self.method.variable() {
+                variable::code(self.method).shifts
+            } else {
+                0
+            }
+    }
+    pub fn grouped_items(&self) -> Option<usize> {
+        self.method
+            .compact()
+            .then(|| 2 * (self.n - self.counts[self.last()]) + variable::GROUPED.len())
     }
     pub fn verification_hashes(&self) -> usize {
         self.counts[..self.last()]
@@ -242,7 +300,11 @@ impl Profile {
             .enumerate()
             .map(|(d, &count)| count * (self.last() + self.prefix() - d))
             .sum::<usize>()
-            + usize::from(self.method.variable()) * variable::EXTRA
+            + if self.method.variable() {
+                variable::code(self.method).extra
+            } else {
+                0
+            }
     }
     pub fn width(&self) -> usize {
         self.last().ilog2() as usize + 1
@@ -398,6 +460,43 @@ impl Signer {
     }
     /// Consuming the signer prevents reuse of this one-time key through the API.
     pub fn sign(self, value: Big, width: usize, mirror: bool) -> Result<(Witness, bool)> {
+        self.builder().build(value, width, mirror)
+    }
+    fn builder(&self) -> WitnessBuilder<'_> {
+        WitnessBuilder {
+            profile: &self.profile,
+            chains: Some(&self.chains),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn witness(&self, mask: usize, digits: &[usize], reverse: bool) -> Witness {
+        self.builder().witness(mask, digits, reverse)
+    }
+}
+
+// Every signer opening has the same size. A sizing pass uses the real
+// selectors and leaf choice with zero placeholders, without creating keys.
+pub(crate) fn template(
+    p: &Profile,
+    value: Big,
+    width: usize,
+    mirror: bool,
+) -> Result<(Witness, bool)> {
+    WitnessBuilder {
+        profile: p,
+        chains: None,
+    }
+    .build(value, width, mirror)
+}
+struct WitnessBuilder<'a> {
+    profile: &'a Profile,
+    chains: Option<&'a Keys>,
+}
+impl WitnessBuilder<'_> {
+    fn node(&self, i: usize, d: usize) -> Vec<u8> {
+        self.chains.map_or([0; 32], |rows| rows[i][d]).to_vec()
+    }
+    fn build(&self, value: Big, width: usize, mirror: bool) -> Result<(Witness, bool)> {
         ensure!(
             width > 0 && width <= self.profile.bits && value.bits() <= width as u64,
             "symbol does not fit"
@@ -407,39 +506,61 @@ impl Signer {
         if mirror && self.profile.method.mirrored() {
             let rw = self.witness(mask, &digits, true);
             let cost = |w: &Witness| w.iter().map(Vec::len).sum::<usize>();
-            if cost(&rw) + 32 < cost(&fw) {
-                return Ok((rw, true));
+            let (best, rev) = if cost(&rw) + 32 < cost(&fw) {
+                (rw, true)
+            } else {
+                (fw, false)
+            };
+            if self.profile.method.compact()
+                && let Some(shifts) = variable::grouped_selectors(self.profile, &digits)?
+            {
+                let c = variable::code(self.profile.method);
+                let grouped = self.shifted_witness(&digits, false, shifts);
+                // Grouped, universal, and reversed universal have control
+                // blocks at depths 1, 2 and 3 in the precommitted tree.
+                if cost(&grouped) + c.movement_cost(true)
+                    <= cost(&best) + c.movement_cost(false) + 32 * (1 + usize::from(rev))
+                {
+                    return Ok((grouped, false));
+                }
             }
+            return Ok((best, rev));
         }
         Ok((fw, false))
     }
-    pub(crate) fn witness(&self, mask: usize, digits: &[usize], reverse: bool) -> Witness {
-        let p = &self.profile;
+    fn shifted_witness(&self, digits: &[usize], reverse: bool, shifts: Witness) -> Witness {
+        let p = self.profile;
         let mut pool: Vec<_> = (0..p.n).collect();
-        if p.method.variable() {
-            // Consume the very same rows in either leaf. At pool length n,
-            // the two selector values then sum to n-1, including duplicates.
-            let mut take = |d: usize| {
-                let pos = pool.iter().position(|&i| digits[i] == d).unwrap();
-                let s = if reverse { pool.len() - 1 - pos } else { pos };
-                (scriptnum(s), self.chains[pool.remove(pos)][d].to_vec())
-            };
-            let shifts = variable::selectors(p, digits).unwrap();
-            let mut w = Vec::with_capacity(p.witness_items());
-            let mut nodes = vec![vec![]; variable::MOBILE];
-            for (i, d) in variable::order(&shifts).unwrap() {
-                let (pos, node) = take(d);
-                w.push(pos);
-                nodes[i] = node;
-            }
-            w.extend(nodes);
-            w.extend(shifts);
-            for d in variable::fixed(p) {
-                let (pos, node) = take(d);
-                w.extend([pos, node]);
-            }
-            return w;
+        // Consume the very same rows in either leaf. At pool length n,
+        // the two selector values then sum to n-1, including duplicates.
+        let mut take = |d: usize| {
+            let pos = pool.iter().position(|&i| digits[i] == d).unwrap();
+            let s = if reverse { pool.len() - 1 - pos } else { pos };
+            (scriptnum(s), self.node(pool.remove(pos), d))
+        };
+
+        let mut w = Vec::with_capacity(p.witness_items());
+        let c = variable::code(p.method);
+        let mut nodes = vec![vec![]; c.digits.len()];
+        for (i, d) in variable::order(c, &shifts).unwrap() {
+            let (pos, node) = take(d);
+            w.push(pos);
+            nodes[i] = node;
         }
+        w.extend(nodes);
+        w.extend(shifts);
+        for d in variable::fixed(p) {
+            let (pos, node) = take(d);
+            w.extend([pos, node]);
+        }
+        w
+    }
+    fn witness(&self, mask: usize, digits: &[usize], reverse: bool) -> Witness {
+        let p = self.profile;
+        if p.method.variable() {
+            return self.shifted_witness(digits, reverse, variable::selectors(p, digits).unwrap());
+        }
+        let mut pool: Vec<_> = (0..p.n).collect();
         if reverse {
             pool.reverse();
         }
@@ -457,7 +578,7 @@ impl Signer {
             let row = pool.remove(pos);
             let off = usize::from(p.method == Method::Mixed && j >= 3 && (j - 3) % 2 == 1) * 2;
             w.push(scriptnum(pos + off));
-            w.push(self.chains[row][d].to_vec());
+            w.push(self.node(row, d));
         }
         w
     }
@@ -487,7 +608,8 @@ pub struct Opening {
 }
 pub fn open(p: &Profile, ends: &[Key], w: &[Vec<u8>], reverse: bool) -> Result<Opening> {
     ensure!(
-        ends.len() == p.n && w.len() == p.witness_items(),
+        ends.len() == p.n
+            && (w.len() == p.witness_items() || (!reverse && Some(w.len()) == p.grouped_items())),
         "wrong witness shape"
     );
     ensure!(
@@ -535,10 +657,16 @@ pub fn open(p: &Profile, ends: &[Key], w: &[Vec<u8>], reverse: bool) -> Result<O
     };
     let mut mask = 0;
     if p.method.variable() {
-        let (indices, w) = w.split_at(variable::MOBILE);
-        let (nodes, w) = w.split_at(variable::MOBILE);
-        let (shifts, fixed) = w.split_at(variable::SHIFTS);
-        for (raw, (i, d)) in indices.iter().zip(variable::order(shifts)?) {
+        let c = variable::code(p.method);
+        let len = if w.len() == p.witness_items() {
+            c.shifts
+        } else {
+            variable::GROUPED.len()
+        };
+        let (indices, w) = w.split_at(c.digits.len());
+        let (nodes, w) = w.split_at(c.digits.len());
+        let (shifts, fixed) = w.split_at(len);
+        for (raw, (i, d)) in indices.iter().zip(variable::order(c, shifts)?) {
             check(select(raw, false)?, node(&nodes[i])?, d)?;
         }
         for (pair, d) in fixed.as_chunks::<2>().0.iter().zip(variable::fixed(p)) {
