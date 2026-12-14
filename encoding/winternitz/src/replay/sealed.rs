@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     plan::STANDARD,
     random_key,
-    sealed::{Budget, PAGE, Pending, PublicSlot, manifest, read_slot, release_script, unseal},
+    sealed::{Budget, PAGE, PadKey, PublicSlot, manifest, read_slot, release_script, unseal},
 };
 use bitcoin::{
     Txid,
@@ -298,7 +298,12 @@ pub fn replay(
     let root = manifest(data.len(), &public)?;
     let signer = Signer::new(budget.release.clone());
     let ends = signer.ends.clone();
-    let release = path(vec![release_script(&root, &budget.release, &ends)?], 0)?;
+    let pad = PadKey::new();
+    let pin = pad.pin();
+    let release = path(
+        vec![release_script(&root, &pin, &budget.release, &ends)?],
+        0,
+    )?;
     let fee_secret = random_key();
     let fee = sponsor(&fee_secret);
     let locks: Vec<_> = locks
@@ -323,7 +328,7 @@ pub fn replay(
     )?;
 
     let mut measured = Measured::default();
-    let pending = Pending::seal(&root, data, signers)?;
+    let pending = pad.seal(&root, data, signers)?;
     ensure!(
         pending.ciphertext().len() == budget.packet,
         "packet price mismatch"
@@ -335,6 +340,12 @@ pub fn replay(
         "parent price mismatch"
     );
     let parent = measured.mine(&node, mining, &[tx])?.remove(0);
+    // The agreed setup fee outpoint identifies the parent independently
+    // of the release. Its txid is authenticated by the signed digest.
+    ensure!(
+        parent.input.len() == 1 && parent.input[0].previous_output == coins[&fee.address],
+        "wrong data commitment"
+    );
     let parent_id = parent.compute_txid();
     let carriers = reveals(parent_id, &pages, budget)?;
     // A changed page cannot satisfy its confirmed P2WSH output.
@@ -346,7 +357,13 @@ pub fn replay(
     let confirmed = measured.mine(&node, mining, &carriers)?;
     let packet = collect(&parent, &confirmed, budget.packet)?;
     let id = parent_id.to_byte_array();
-    let w = pending.release(&root, &id, &packet, signer)?;
+    let w = pending.release(&id, &packet, signer)?;
+    let mut wrong_key = w.clone();
+    wrong_key.last_mut().context("missing pad key")?[0] ^= 1;
+    reject(
+        &node,
+        serialize_hex(&spend(&[(&release, &wrong_key)], &coins)),
+    )?;
     let mut damaged = w.clone();
     damaged
         .iter_mut()
@@ -371,7 +388,7 @@ pub fn replay(
         "wrong funded release"
     );
 
-    let plain = unseal(&root, &id, &packet, &budget.release, &ends, &witness)?;
+    let plain = unseal(&root, &id, &packet, &pin, &budget.release, &ends, &witness)?;
     let (proof, labels, bit, label) =
         translate(&public, dir.path(), &plain, data.len(), labels_out)?;
     ensure!(proof == data, "recovered proof differs");

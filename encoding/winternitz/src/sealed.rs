@@ -14,8 +14,8 @@ use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use sha2::{Digest, Sha512};
 
-const DOMAIN: &[u8] = b"pq-research/sealed/v2";
-const HEADER: usize = 128;
+const DOMAIN: &[u8] = b"pq-research/sealed/v3";
+const HEADER: usize = 64;
 // Seven data pushes, OP_0 OP_IF ... OP_ENDIF OP_TRUE. The script must
 // fit the 3,600-byte standard P2WSH limit, including push encodings.
 pub const PAGE: usize = 3575;
@@ -71,10 +71,11 @@ impl Budget {
             anchor.iter().flatten().count() == 1
                 && release.method.guard()
                 && release.bits >= HEADER * 8
-                && release.verification_hashes() <= 9790,
+                && release.verification_hashes() < 9790,
             "invalid release parameters"
         );
-        let nodes = population(&inner)? + nodes(&release);
+        // The pad key and its SHA-256 pin form a one-step chain.
+        let nodes = population(&inner)? + nodes(&release) + 2;
         if nodes > original_nodes {
             return Ok(None);
         }
@@ -106,8 +107,11 @@ impl Budget {
             weights.push(input);
         }
         carriers.push((weights.len(), tx_weight(&weights)));
-        // A 64-byte setup commitment and OP_DROP precede the guarded leaf.
-        let release_wu = tx_weight(&[Weights::new(&release, false).input[1] + 66]);
+        // Add a 64-byte setup commitment, a width-checked hashlock and
+        // its one additional witness item to the existing guarded leaf.
+        let k = release.witness_items() + 2;
+        let additional = 66 + 39 + 33 + compact_len(k + 1) - compact_len(k);
+        let release_wu = tx_weight(&[Weights::new(&release, false).input[1] + additional]);
         let result = Self {
             inner,
             nodes,
@@ -176,14 +180,22 @@ pub(crate) fn manifest(bytes: usize, slots: &[PublicSlot]) -> Result<Root> {
     Ok(h.finalize().into())
 }
 
-pub(crate) fn release_script(root: &Root, profile: &Profile, ends: &[Key]) -> Result<Vec<u8>> {
+pub(crate) fn release_script(
+    root: &Root,
+    pin: &Key,
+    profile: &Profile,
+    ends: &[Key],
+) -> Result<Vec<u8>> {
     ensure!(
         profile.method.guard() && profile.bits >= HEADER * 8,
         "invalid release profile"
     );
     let mut script = vec![64];
     script.extend(root);
-    script.push(0x75);
+    script.push(0x75); // OP_DROP
+    script.extend([0x82, 1, 32, 0x88, 0xa8, 32]); // SIZE 32 EQUALVERIFY SHA256
+    script.extend(pin);
+    script.push(0x88); // EQUALVERIFY
     script.extend(leaf(profile, &[ends.to_vec()])?);
     Ok(script)
 }
@@ -275,51 +287,55 @@ fn message(root: &Root, key: &Key, parent: &Key, data: &[u8]) -> [u8; HEADER] {
     h.update(parent);
     h.update((data.len() as u64).to_be_bytes());
     h.update(data);
-    let mut msg = [0; HEADER];
-    msg[..32].copy_from_slice(key);
-    msg[32..64].copy_from_slice(parent);
-    msg[64..].copy_from_slice(&h.finalize());
-    msg
+    h.finalize().into()
+}
+
+/// The pad key is fixed before funding. Only its SHA-256 pin is public.
+pub(crate) struct PadKey(Key);
+
+impl PadKey {
+    pub fn new() -> Self {
+        Self(random_key())
+    }
+
+    pub fn pin(&self) -> Key {
+        hash(&[&self.0])
+    }
+
+    pub fn seal(self, root: &Root, proof: &[u8], signers: Vec<(Signer, Slot)>) -> Result<Pending> {
+        let mut plain = Vec::new();
+        for (s, slot) in signers {
+            write_slot(s, slot, proof, &mut plain)?;
+        }
+        Ok(Pending {
+            root: *root,
+            key: self.0,
+            ciphertext: crypt(root, &self.0, &plain),
+        })
+    }
 }
 
 pub(crate) struct Pending {
+    root: Root,
     key: Key,
     ciphertext: Vec<u8>,
 }
 
 impl Pending {
-    pub fn seal(root: &Root, proof: &[u8], signers: Vec<(Signer, Slot)>) -> Result<Self> {
-        let mut plain = Vec::new();
-        for (s, slot) in signers {
-            write_slot(s, slot, proof, &mut plain)?;
-        }
-        let key = random_key();
-        Ok(Self {
-            key,
-            ciphertext: crypt(root, &key, &plain),
-        })
-    }
-
     pub fn ciphertext(&self) -> &[u8] {
         &self.ciphertext
     }
 
     /// Call only after fetching the complete ciphertext from confirmed spends.
-    pub fn release(
-        self,
-        root: &Root,
-        parent: &Key,
-        confirmed: &[u8],
-        signer: Signer,
-    ) -> Result<Vec<Vec<u8>>> {
+    pub fn release(self, parent: &Key, confirmed: &[u8], signer: Signer) -> Result<Vec<Vec<u8>>> {
         ensure!(
             confirmed == self.ciphertext,
             "unconfirmed or changed packet"
         );
-        let msg = message(root, &self.key, parent, confirmed);
-        Ok(signer
-            .sign(BigUint::from_bytes_be(&msg), HEADER * 8, false)?
-            .0)
+        let msg = message(&self.root, &self.key, parent, confirmed);
+        let (mut items, _) = signer.sign(BigUint::from_bytes_be(&msg), HEADER * 8, false)?;
+        items.push(self.key.to_vec());
+        Ok(items)
     }
 }
 
@@ -327,16 +343,19 @@ pub(crate) fn unseal(
     root: &Root,
     parent: &Key,
     confirmed: &[u8],
+    pin: &Key,
     p: &Profile,
     ends: &[Key],
     items: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
+    let (raw, items) = items.split_last().context("missing pad key")?;
+    let key: Key = raw.as_slice().try_into()?;
+    ensure!(hash(&[&key]) == *pin, "wrong pad key");
     let op = open(p, ends, items, false)?;
     let bytes = op.rank.to_bytes_be();
     ensure!(bytes.len() <= HEADER, "release outside funded width");
     let mut msg = [0; HEADER];
     msg[HEADER - bytes.len()..].copy_from_slice(&bytes);
-    let key = msg[..32].try_into()?;
     ensure!(
         message(root, &key, parent, confirmed) == msg,
         "invalid release commitment"
@@ -396,10 +415,12 @@ mod tests {
         let p = Budget::candidate(3216)?.unwrap().release;
         let receiver = Signer::new(p.clone());
         let ends = receiver.ends.clone();
-        let pending = Pending::seal(&root, &data, vec![(signer, s.slot)])?;
+        let pad = PadKey::new();
+        let pin = pad.pin();
+        let pending = pad.seal(&root, &data, vec![(signer, s.slot)])?;
         let ciphertext = pending.ciphertext().to_vec();
-        let items = pending.release(&root, &parent, &ciphertext, receiver)?;
-        let get = |r, id, ct: &[u8], w: &[Vec<u8>]| unseal(r, id, ct, &p, &ends, w);
+        let items = pending.release(&parent, &ciphertext, receiver)?;
+        let get = |r, id, ct: &[u8], w: &[Vec<u8>]| unseal(r, id, ct, &pin, &p, &ends, w);
         let mut plain = get(&root, &parent, &ciphertext, &items)?;
         let nodes = plain.as_slice();
         assert_eq!(nodes.len(), 32 * 308);
@@ -421,19 +442,19 @@ mod tests {
         let mut changed = ciphertext.clone();
         changed[3] ^= 1;
         assert!(get(&root, &parent, &changed, &items).is_err());
+        let mut wrong_key = items.clone();
+        wrong_key.last_mut().unwrap()[0] ^= 1;
+        assert!(get(&root, &parent, &ciphertext, &wrong_key).is_err());
+        assert!(get(&root, &parent, &ciphertext, &items[..items.len() - 1]).is_err());
         let mut damaged = items;
         damaged.iter_mut().find(|x| x.len() == 32).unwrap().pop();
         assert!(get(&root, &parent, &ciphertext, &damaged).is_err());
 
         let (s, signer) = inner()?;
-        let pending = Pending::seal(&root, &data, vec![(signer, s.slot)])?;
+        let pending = PadKey::new().seal(&root, &data, vec![(signer, s.slot)])?;
         let mut wrong = pending.ciphertext().to_vec();
         wrong[0] ^= 1;
-        assert!(
-            pending
-                .release(&root, &parent, &wrong, Signer::new(p))
-                .is_err()
-        );
+        assert!(pending.release(&parent, &wrong, Signer::new(p)).is_err());
         Ok(())
     }
 
@@ -484,7 +505,7 @@ mod tests {
             assert!(vb < 25 * n);
             assert_eq!(txs, b.carriers.len() + 2);
             assert!(b.nodes <= b.original_nodes);
-            assert_eq!(b.nodes, population(&b.inner)? + nodes(&b.release));
+            assert_eq!(b.nodes, population(&b.inner)? + nodes(&b.release) + 2);
             assert_eq!(
                 b.carriers.iter().map(|c| c.0).sum::<usize>(),
                 b.packet.div_ceil(PAGE)
@@ -499,7 +520,7 @@ mod tests {
             assert_eq!(wu, weights.iter().sum::<usize>());
             assert_eq!(vb, weights.iter().map(|w| w.div_ceil(4)).sum::<usize>());
             if n == 80000 {
-                assert_eq!((txs, wu, vb), (10, 3_262_916, 815_734));
+                assert_eq!((txs, wu, vb), (10, 3_255_087, 813_776));
             }
         }
         Ok(())
