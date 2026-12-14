@@ -155,3 +155,24 @@ For short slots, rank successive occurrences of distance $h$ by the integer $k^{
 For 80,000 bytes, the first 298 slots cover 79,864 bytes. The remaining **136 bytes** use 177 openings and 43 unused endpoints on chains of 80 steps. The tail needs 31,968,032 public bytes. One verifier copy needs $298\cdot59{,}939{,}968+31{,}968{,}032=17{,}894{,}078{,}496$ bytes.
 
 [Regression tests](winternitz/tests/variable.rs) compare integer and Boolean ranks, check independent reference vectors and price serialized witnesses. The [independent Python checker](check_compact.py) recomputes the codebook and the four 80,000-byte fixtures with standard-library integers. The [Core suite](winternitz/tests/regtest.rs) checks all three leaves and a packed two-block publication. See [reproduction commands and measured weights](README.md#reproduce-the-measurements).
+
+## Why changing the inline histogram cannot reach 25 vB/B
+
+Consider the existing inline family with a fixed roster of $n>0$ independent chains, each at most 100 SHA-256 steps long. The message is determined by the vector of distances to the funded endpoints. The same vector in another order of presentation still decodes to the same message. Count only the following minimum witness costs.
+
+* Each endpoint consumes 33 WU for the 32-byte value and push opcode, even when omitted. Write $w(0)=33$.
+* An active chain at distance $1\le d\le100$ needs another 33 WU for a raw 32-byte opening and its length, at least one comparison opcode and at least $\lceil d/2\rceil$ hash opcodes. Each `OP_HASH256` advances just one path by two steps. Thus $w(d)=67+\lceil d/2\rceil$ is a lower bound. Ignore selectors, guards, stack operations and all transaction framing.
+
+A rate of 25 vB/B is 12.5 WU per input bit. Put $x=2^{-1/12.5}$. The sum of the weights of all possible distances on one chain satisfies
+
+$$
+Z=x^{33}+2\sum_{j=1}^{50}x^{67+j}<1.
+$$
+
+One can check the inequality with rational arithmetic by replacing $x$ with the larger $9461/10000$. For $b$ bits, select one legal presentation for each of the $2^b$ messages. Their distance vectors must be distinct. If all the presentations fit in $W$ weight units, summing over those vectors and then over the entire product space gives
+
+$$
+2^b x^W \le \sum_{\text{selected vectors }d} x^{\sum_i w(d_i)} \le Z^n < 1.
+$$
+
+Consequently $W>12.5b$, even before rounding. Convexity of $x^w$ gives the same strict inequality for average weight over uniform messages. This applies even if the histogram, work sum or selector coding is optimized. It depends on explicit endpoints and raw openings, separate unary paths and comparisons, and a fixed roster with no extra information in the selected leaf. It does not cover different commitments or verification rules. The staged designs change these premises by committing the inner setup once and checking it offchain. [Independent arithmetic](check_sealed.py)

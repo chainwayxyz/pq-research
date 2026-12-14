@@ -86,7 +86,18 @@ def dictionary(width):
     return a + b + 32 * (1 << width), x + y + comb(1 << width, 2)
 
 
+def inline_bound():
+    """An exact upper bound for the single-chain sum at 12.5 WU/bit."""
+    from fractions import Fraction
+    upper = Fraction(9461, 10000)
+    assert upper**25 > Fraction(1, 4)
+    total = upper**33 + sum(upper**(67 + (d + 1) // 2) for d in range(1, 101))
+    assert total < 1
+    print(f'Inline chain sum below {float(total):.8f} at 25 vB/B')
+
+
 def main():
+    inline_bound()
     payload = 80_000
     full, last = divmod(payload, 268)
     assert (full, last) == (298, 136)
