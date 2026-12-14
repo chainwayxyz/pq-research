@@ -38,7 +38,7 @@ pub(crate) fn program_len(bytes: usize) -> usize {
         }
 }
 
-fn openings(p: &Profile) -> usize {
+pub(crate) fn openings(p: &Profile) -> usize {
     p.n - p.counts[p.last()]
 }
 

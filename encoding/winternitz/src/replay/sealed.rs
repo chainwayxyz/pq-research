@@ -220,33 +220,64 @@ struct Setup {
     dir: TempDir,
 }
 
+/// Bound the number of large converter tapes in memory. Workers share
+/// public topology only. Joining in slice order also fixes the wire order.
+fn ordered_map<T: Sync, U: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Result<U> + Sync,
+) -> Result<Vec<U>> {
+    use std::thread;
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    let width = items.len().div_ceil(workers).max(1);
+    thread::scope(|scope| {
+        let tasks: Vec<_> = items
+            .chunks(width)
+            .map(|chunk| scope.spawn(|| chunk.iter().map(&f).collect::<Result<Vec<_>>>()))
+            .collect();
+        let mut out = Vec::with_capacity(items.len());
+        for task in tasks {
+            out.extend(
+                task.join()
+                    .map_err(|_| anyhow!("converter worker panicked"))??,
+            );
+        }
+        Ok(out)
+    })
+}
+
 fn setup(plan: &Plan, all: bool) -> Result<Setup> {
     let dir = tempfile::tempdir()?;
-    let mut public = vec![];
-    let mut signers = vec![];
-    let mut locks = None;
-    let mut inputs = plan.iter().flatten().peekable();
-    while let Some(input) = inputs.next() {
+    let inputs: Vec<_> = plan.iter().flatten().enumerate().collect();
+    let prepared = ordered_map(&inputs, |&(i, input)| {
         ensure!(input.slots.len() == 1, "expected a single inner slot");
         let slot = input.slots[0];
         let profile = Profile::new(input.method)?;
         let signer = Signer::new(profile.clone());
-        let tape = if all || inputs.peek().is_none() {
+        let (tape, locks) = if all || i + 1 == inputs.len() {
             let conv = Translation::generate(&signer, slot.bits)?;
-            locks = Some(conv.first());
             let data = bincode::serialize(&conv)?;
             fs::write(dir.path().join(slot.start.to_string()), &data)?;
-            Some(Sha512::digest(&data).into())
+            (Some(Sha512::digest(&data).into()), Some(conv.first()))
         } else {
-            None // diagnostic replay authenticates the final converter only
+            (None, None) // diagnostic replay authenticates the final converter only
         };
-        public.push(PublicSlot {
+        let public = PublicSlot {
             slot,
             profile,
             ends: signer.ends.clone(),
             tape,
-        });
-        signers.push((signer, slot));
+        };
+        Ok((public, signer, locks))
+    })?;
+    let mut public = vec![];
+    let mut signers = vec![];
+    let mut locks = None;
+    for (entry, signer, pair) in prepared {
+        locks = pair;
+        signers.push((signer, entry.slot));
+        public.push(entry);
     }
     Ok(Setup {
         public,
@@ -264,13 +295,21 @@ fn translate(
     labels_out: Option<&Path>,
 ) -> Result<(Vec<u8>, usize, usize, Key)> {
     let mut packet = plain;
-    let mut assembled = Assembler::new(bytes)?;
-    let mut labels = vec![];
-    let mut selected = None;
+    let mut jobs = vec![];
     for s in public {
-        let op = read_slot(s, &mut packet)?;
+        let len = 32 * crate::sealed::openings(&s.profile);
+        let (raw, next) = packet
+            .split_at_checked(len)
+            .context("truncated sealed slot")?;
+        jobs.push((s, raw));
+        packet = next;
+    }
+    ensure!(packet.is_empty(), "trailing sealed nodes");
+    let decoded = ordered_map(&jobs, |&(s, mut raw)| {
+        let op = read_slot(s, &mut raw)?;
+        ensure!(raw.is_empty(), "trailing slot nodes");
         let v = logical_value(&op.rank, s.profile.method, s.slot.bits)?;
-        if let Some(expected) = s.tape {
+        let active = if let Some(expected) = s.tape {
             let file = dir.join(s.slot.start.to_string());
             let data = fs::read(&file)?;
             ensure!(
@@ -280,13 +319,23 @@ fn translate(
             let conv: Translation = bincode::deserialize(&data)?;
             let active = conv.recover(&op)?;
             ensure!(active.len() == s.slot.bits, "incorrect number of labels");
-            selected = Some((v.bit((s.slot.bits - 1) as u64) as usize, active[0]));
-            labels.extend(active);
             fs::remove_file(file)?;
-        }
-        assembled.insert(s.slot, v)?;
+            active
+        } else {
+            vec![]
+        };
+        Ok((s.slot, v, active))
+    })?;
+    let mut assembled = Assembler::new(bytes)?;
+    let mut labels = vec![];
+    let mut selected = None;
+    for (slot, v, active) in decoded {
+        selected = active
+            .first()
+            .map(|&key| (v.bit((slot.bits - 1) as u64) as usize, key));
+        labels.extend(active);
+        assembled.insert(slot, v)?;
     }
-    ensure!(packet.is_empty(), "trailing sealed nodes");
     let stream = assembled.finish()?;
     if let Some(path) = labels_out {
         ensure!(labels.len() == bytes * 8, "incomplete label stream");
@@ -435,6 +484,23 @@ pub fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uneven_worker_groups_preserve_order_and_propagate_failure() -> Result<()> {
+        let input: Vec<_> = (0..17).collect();
+        assert_eq!(
+            ordered_map(&input, |&i| Ok(i * 2))?,
+            (0..34).step_by(2).collect::<Vec<_>>()
+        );
+        assert!(
+            ordered_map(&input, |&i| {
+                ensure!(i != 13, "damaged tape");
+                Ok(i)
+            })
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn consistent_page_lengths_and_canonical_pushes() -> Result<()> {
